@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SyncPlay</string>
+    <string name="notification_channel_playback">Playback session</string>
+    <string name="notification_session_active">Watch party in progress</string>
+</resources>

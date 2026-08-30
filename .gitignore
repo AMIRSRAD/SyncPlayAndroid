@@ -1,0 +1,17 @@
+*.iml
+.gradle/
+build/
+local.properties
+.idea/
+.cxx/
+*.apk
+*.ap_
+*.dex
+*.class
+captures/
+.externalNativeBuild/
+.DS_Store
+
+# Release artifacts, named to match the Windows build.
+/dist/
+.kotlin/

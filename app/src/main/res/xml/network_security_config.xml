@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SyncPlay's relay protocol is plain ws:// with no TLS - that is the Windows build's
+  design, and this client has to match it to interoperate at all.
+
+  Android blocks cleartext by default from API 28, so it must be re-enabled here or
+  every connection fails. Scoping this to private LAN ranges would be preferable, but
+  Android's network security config matches domains, not CIDR blocks, and a host can sit
+  on any address the user can reach - so a global allowance is the only workable option.
+
+  The security model is therefore the same as the desktop app's: trusted LAN only.
+  Anyone able to reach the port and present the 6-character code can join, and chat and
+  playback state travel in the clear. The UI warns about this on the join screen.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
