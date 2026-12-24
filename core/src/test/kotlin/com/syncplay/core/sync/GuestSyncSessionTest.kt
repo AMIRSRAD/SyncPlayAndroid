@@ -355,4 +355,70 @@ class GuestSyncSessionTest {
         session.onRelayState(12.0, true, 1.5, seq = 3, hostLatency = 0.0)
         assertEquals(listOf(true to 1.5), changes)
     }
+
+    // ------------------------------------------------------------ paused repeats
+
+    @Test
+    fun `a repeated pause does not seek again when the first seek landed off target`() {
+        setup(playing = false)
+        session.onRelayState(100.0, false, 1.0, seq = 1, hostLatency = 0.0)
+        player.time = 100.4
+        player.clear()
+        for (seq in 2L..5L) session.onRelayState(100.0, false, 1.0, seq, hostLatency = 0.0)
+        assertTrue(player.seeks.isEmpty())
+        assertEquals(5L, session.lastRemoteSeq, "still recorded")
+    }
+
+    @Test
+    fun `a repeat stops a guest that missed the pause`() {
+        setup(playing = false)
+        session.onRelayState(100.0, false, 1.0, seq = 1, hostLatency = 0.0)
+        player.playing = true
+        player.time = 100.5
+        session.onRelayState(100.0, false, 1.0, seq = 2, hostLatency = 0.0)
+        assertFalse(player.playing)
+        assertEquals(100.0, player.time)
+    }
+
+    @Test
+    fun `a repeat still corrects a guest that is far off`() {
+        setup(playing = false)
+        session.onRelayState(100.0, false, 1.0, seq = 1, hostLatency = 0.0)
+        player.time = 0.0 // it opened its own copy of the file
+        session.onRelayState(100.0, false, 1.0, seq = 2, hostLatency = 0.0)
+        assertEquals(100.0, player.time)
+    }
+
+    @Test
+    fun `a small seek by the paused host is not mistaken for a repeat`() {
+        setup(playing = false)
+        session.onRelayState(100.0, false, 1.0, seq = 1, hostLatency = 0.0)
+        session.onRelayState(100.5, false, 1.0, seq = 2, hostLatency = 0.0)
+        assertEquals(100.5, player.time)
+    }
+
+    @Test
+    fun `repeats while buffering are recorded and settle in one seek`() {
+        setup(localTime = 90.0)
+        session.onRelayState(90.0, true, 1.0, seq = 1, hostLatency = 0.0)
+        session.setLocalBuffering(true)
+        player.clear()
+        for (seq in 2L..4L) session.onRelayState(100.0, false, 1.0, seq, hostLatency = 0.0)
+        assertTrue(player.seeks.isEmpty())
+        session.setLocalBuffering(false)
+        assertEquals(listOf(100.0), player.seeks)
+        player.time = 100.3
+        session.onRelayState(100.0, false, 1.0, seq = 5, hostLatency = 0.0)
+        assertEquals(listOf(100.0), player.seeks, "the catch-up counts as applied")
+    }
+
+    @Test
+    fun `repeats announce nothing`() {
+        setup()
+        val changes = mutableListOf<Boolean>()
+        session.onRemoteStateChange = { playing, _ -> changes += playing }
+        session.onRelayState(99.0, true, 1.0, seq = 1, hostLatency = 0.0)
+        for (seq in 2L..5L) session.onRelayState(100.0, false, 1.0, seq, hostLatency = 0.0)
+        assertEquals(listOf(false), changes)
+    }
 }

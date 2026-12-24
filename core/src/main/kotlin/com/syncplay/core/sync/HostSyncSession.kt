@@ -93,16 +93,20 @@ class HostSyncSession(
     }
 
     /**
-     * Periodic broadcast. A paused host sends nothing at all on this path — which is why
-     * a lost pause packet strands a guest, a known upstream weakness the guest side
-     * compensates for rather than relies on.
+     * Periodic broadcast. Repeated while paused too, more slowly, so a guest that missed
+     * the pause cannot play on forever.
+     *
+     * Not while paused with nothing loaded: the player then reports 0:00, which would pull
+     * every guest back to the start. A known duration is what says something is loaded.
      */
     fun tick(latencySeconds: Double) {
         if (guestCount <= 0) return
-        if (!player.isPlaying()) return
+        val playing = player.isPlaying()
+        if (!playing && (localFile?.duration ?: 0.0) <= 0.0) return
+        val interval = if (playing) SEND_INTERVAL_MS else PAUSED_SEND_INTERVAL_MS
         val now = clock.nowMillis()
         val last = lastSendAtMs
-        if (last != null && now - last < SEND_INTERVAL_MS) return
+        if (last != null && now - last < interval) return
         sendStateNow(latencySeconds)
         // Updated whether or not the send actually went out, and never touched by the
         // immediate local-action path — those must not reset the timer.
@@ -227,6 +231,7 @@ class HostSyncSession(
 
     companion object {
         const val SEND_INTERVAL_MS = 1_500L
+        const val PAUSED_SEND_INTERVAL_MS = 5_000L
         const val DURATION_RESEND_EPSILON = 0.5
         const val URL_HASH_PREFIX = "url:"
 

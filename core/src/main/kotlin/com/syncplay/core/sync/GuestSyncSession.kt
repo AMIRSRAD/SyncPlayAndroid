@@ -45,6 +45,9 @@ class GuestSyncSession(
     private var allowImmediateSeekUntilMillis: Long = 0L
     private var hostOnline: Boolean = false
 
+    /** Position of the paused state we last applied, or null if the last one was playing. */
+    private var appliedPauseTime: Double? = null
+
     var sessionActive: Boolean = false
     var transportConnected: Boolean = false
 
@@ -103,7 +106,19 @@ class GuestSyncSession(
         val now = clock.nowMillis()
         val allowImmediate = allowImmediateSeekUntilMillis != 0L && now <= allowImmediateSeekUntilMillis
 
-        engine.applyState(SyncState(target, playing, speed, seq), allowImmediate)
+        val state = SyncState(target, playing, speed, seq)
+        // A paused host repeats itself every few seconds. A seek can land slightly off
+        // target, and seeking again on every repeat would never settle.
+        val applied = appliedPauseTime
+        if (!allowImmediate && applied != null && abs(target - applied) < REPEAT_EPSILON &&
+            engine.isPausedNear(state)
+        ) {
+            engine.holdPaused(state)
+            return
+        }
+
+        engine.applyState(state, allowImmediate)
+        appliedPauseTime = if (playing) null else target
 
         // The snap window is one-shot: consume it so a later frame does not hard-seek.
         if (allowImmediate) allowImmediateSeekUntilMillis = 0L
@@ -151,8 +166,8 @@ class GuestSyncSession(
      * Jump to wherever the host is *now*, based on the newest state we hold.
      *
      * Used after a buffer refill and after loading a shared URL. Both leave the guest at
-     * a position the host left long ago, and a paused host broadcasts nothing at all, so
-     * without this the guest can sit at 0:00 indefinitely.
+     * a position the host left long ago. A paused host repeats its state only every few
+     * seconds, and not at all up to desktop 1.3.1, so without this the guest can sit at 0:00.
      */
     fun resyncToLastKnownState(): Boolean {
         if (!sessionActive) return false
@@ -170,6 +185,7 @@ class GuestSyncSession(
         }
 
         engine.applyState(SyncState(time, playing, speed, lastRemoteSeq), true)
+        appliedPauseTime = if (playing) null else time
         return true
     }
 
@@ -225,6 +241,7 @@ class GuestSyncSession(
         allowImmediateSeekUntilMillis = 0L
         localBuffering = false
         hostOnline = false
+        appliedPauseTime = null
         engine.reset()
     }
 
@@ -261,6 +278,8 @@ class GuestSyncSession(
         /** Upper bound on post-stall extrapolation. */
         const val MAX_EXTRAPOLATION_SECONDS = 120.0
 
+        /** Two paused positions this close are the same state sent again. */
+        const val REPEAT_EPSILON = 0.001
 
         const val SYNCED_THRESHOLD = 0.12
         const val DRIFTING_THRESHOLD = 0.75

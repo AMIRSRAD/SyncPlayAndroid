@@ -104,7 +104,8 @@ moderateDrift       = 0.25 s
 hardSeek            = 1.00 s
 maxRateAdjust       = 0.03      (plus/minus 3%)
 speedEma            = 0.6 * old + 0.4 * target, dead zone below 0.001
-sendInterval        = 1500 ms   (host, while playing only)
+sendInterval        = 1500 ms   (host, while playing)
+pausedSendInterval  = 5000 ms   (host, while paused with media loaded)
 pingInterval        = 2000 ms
 immediateSeekWindow = 1500 ms
 rttEma              = 0.8 * old + 0.2 * sample
@@ -150,7 +151,7 @@ entry and `false` on exit so other peers can show "X is buffering".
 > follows every seek. See section 9.
 
 **2. Resync immediately after loading a shared URL.** Accepting an `open_url` starts
-playback at 0:00, and a **paused host broadcasts nothing** — so without an explicit
+playback at 0:00, and a **paused host repeats its state only every 5 s** (never, up to desktop 1.3.1) — so without an explicit
 resync the guest sits at the start while the host is an hour in. After the source is
 ready, apply the newest known state with an immediate (non-gradual) seek, extrapolating
 by elapsed time if the host was playing.
@@ -168,10 +169,13 @@ The guest UI **never touches its own player directly**. It sends `intent`
 (`play` / `pause` / `seek` / `seek_delta` / `speed`) and arms the 1500 ms immediate-seek
 window on seeks. The host executes and rebroadcasts the authoritative `state`.
 
-### Known upstream quirk to design around
-The host only broadcasts **while playing** — a pause is a single immediate send with no
-heartbeat. A dropped pause packet leaves the guest playing. Android should treat a long
-`state` silence while "playing" as a resync trigger (showing "Resyncing"), not as truth.
+### Repeated pauses
+
+A paused host repeats its state every 5 s, so a guest that missed the pause still stops.
+Nothing is repeated while no media is loaded, because the player then reports 0:00. A guest
+skips a repeat when it is paused, the position equals the paused one it last applied, and it is
+within 1 s of it; otherwise a seek landing slightly off target would repeat forever. Hosts up to
+desktop 1.3.1 and Android 2.1.0 send a pause only once.
 
 ---
 
@@ -291,7 +295,7 @@ shares a YouTube link.
 - Ktor WebSocket server on 49152, code generation, full authorization rules,
   fan-out, `peer_update` (roster with `names` / `hostName`), reconnect re-push of
   file / URL / state.
-- Host-side `state` broadcast at 1500 ms while playing, plus immediate on local action,
+- Host-side `state` broadcast at 1500 ms while playing and 5 s while paused, plus immediate on local action,
   and **suppressed while the host's own stream reloads** (section 2).
 - Local IPv4 discovery for the advertised URL; invite-link generation.
 

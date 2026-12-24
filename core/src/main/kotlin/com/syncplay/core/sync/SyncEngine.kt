@@ -32,6 +32,18 @@ class SyncEngine(private val player: PlayerPort) {
         speedCorrection = 0.0
     }
 
+    /**
+     * True when we are already paused about where [s] says.
+     *
+     * The desktop also checks whether a seek is still under way. A [PlayerPort] reports a
+     * seek's target at once, so the position alone answers that here.
+     */
+    fun isPausedNear(s: SyncState): Boolean =
+        !s.playing && !player.isPlaying() && abs(s.time - player.currentTime()) < HARD_SEEK
+
+    /** Restore the host's exact speed without touching the position. */
+    fun holdPaused(s: SyncState) = player.setSpeed(s.speed)
+
     fun applyState(s: SyncState, allowImmediateSeek: Boolean) {
         // 1. Reconcile transport state first, so the drift maths below measures a
         //    playhead that is already moving the way the host says it should be.

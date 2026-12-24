@@ -5,10 +5,10 @@
 | # | Issue | Status |
 |---|---|---|
 | 1 | Invite links joined without asking | **Fixed in 1.3.0** |
-| 2 | A lost pause leaves guests playing | **Open** |
+| 2 | A lost pause leaves guests playing | **Fixed after 1.3.1**, not released yet |
 | 3 | `04` described the latency clamp wrongly | **Fixed** |
 | 4 | "Copy Session Link" from a guest has no address | **Retracted, it was never true** |
-| 5 | Reference docs that disagree with the 1.3.1 code | **Open**, below |
+| 5 | Reference docs that disagree with the 1.3.1 code | **Fixed after 1.3.1**, not released yet |
 
 ## 5. Reference docs that disagree with the code (1.3.1)
 

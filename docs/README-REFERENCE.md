@@ -1,6 +1,7 @@
 # Reference spec — copied from the Windows build
 
-These files are **copies** from `D:\Projects\SyncPlay\docs` at SyncPlay **1.3.1**.
+These files are **copies** from `D:\Projects\SyncPlay\docs` at SyncPlay **1.3.1**,
+plus the changes made since for the release after it (paused state repeated every 5 s).
 They are the contract Android implements; edit them in the Windows repo, then re-copy.
 
 Most relevant here:

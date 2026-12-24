@@ -97,12 +97,10 @@ UI thread could read freed/torn memory.
 > so the render thread cannot swap or reallocate mid-copy. (`WRITE_DISCARD` keeps the
 > map non-blocking, so the render thread only ever waits the brief copy duration.)
 
-### 6. Pause has no heartbeat — [verified] · LOW/MEDIUM · partially mitigated
-The host only broadcasts `state` *while playing* (`SyncSession::tick()` guards on
-`isPlaying()`). A pause is sent once at the moment it happens; if that single packet is
-lost, a guest keeps playing with no re-send. Auto-reconnect resync now re-pushes state
-after a *dropped connection*, but a single lost pause packet on a live socket is still
-not re-sent. (See [04-sync-algorithm.md](04-sync-algorithm.md).)
+### 6. Pause has no heartbeat — ✅ FIXED (after 1.3.1)
+A pause was sent once, so a guest that missed it kept playing. The host now repeats its
+state every 5 s while paused; guests ignore repeats they already follow. Covered by the
+`pause_repeat` test. (See [04-sync-algorithm.md](04-sync-algorithm.md).)
 
 ### 7. "Preferred interface" bind is non-functional — [observed] · LOW
 `SignalingServer::start` always sets `bindAddress = "0.0.0.0"` and never honors the

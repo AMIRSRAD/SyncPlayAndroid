@@ -339,7 +339,9 @@ class SessionController(
             if (info != null) {
                 _playback.update { it.copy(sourceName = info.displayName) }
             }
-            hostSync.stateBroadcastSuppressed = false
+            // Stays suppressed for a file that could not be read: guests would still have
+            // the previous file, and be pulled to wherever this player happens to sit.
+            hostSync.stateBroadcastSuppressed = info?.isValid != true
             announceLocalFileToGuests()
             revalidate()
         }
@@ -404,8 +406,8 @@ class SessionController(
         }
         revalidate()
 
-        // Loading a stream starts at 0:00 while the host may be an hour in — and a paused
-        // host broadcasts nothing at all, so without this the guest would just sit there.
+        // Loading a stream starts at 0:00 while the host may be an hour in, and a paused
+        // host repeats its state rarely (older ones never), so catch up straight away.
         if (!isHosting) scope.launch {
             delay(POST_LOAD_RESYNC_DELAY_MS)
             guest.resyncToLastKnownState()

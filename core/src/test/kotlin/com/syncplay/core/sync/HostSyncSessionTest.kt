@@ -148,12 +148,33 @@ class HostSyncSessionTest {
     }
 
     @Test
-    fun `a paused host broadcasts nothing on the timer`() {
+    fun `a paused host repeats its state every five seconds`() {
+        setup()
+        host.tick(0.0)
+        player.playing = false
+        transport.states.clear()
+        for (t in 250L..15_000L step 250L) {
+            clock.millis = t
+            host.tick(0.0)
+        }
+        assertEquals(3, transport.states.size)
+        assertTrue(transport.states.all { !it.playing && it.time == 10.0 })
+        assertEquals(transport.states.map { it.seq }.distinct().sorted(), transport.states.map { it.seq })
+    }
+
+    @Test
+    fun `a paused host with nothing loaded repeats nothing`() {
         setup()
         player.playing = false
+        player.time = 0.0
         clock.millis = 10_000
+        // A new source whose duration is not known yet, and no source at all.
+        host.setLocalFile(HostFile(size = 1, duration = 0.0, hash = "url:x"))
+        transport.states.clear()
         host.tick(0.0)
-        assertTrue(transport.states.isEmpty(), "the periodic path is playing-only")
+        host.setLocalFile(null)
+        host.tick(0.0)
+        assertTrue(transport.states.isEmpty())
     }
 
     @Test
