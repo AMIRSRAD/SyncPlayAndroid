@@ -1,6 +1,6 @@
 # SyncPlay for Android — Implementation Plan
 
-Companion app to **SyncPlay 1.3.0** (Windows, C++/mpv/ImGui, `D:\Projects\SyncPlay`).
+Companion app to **SyncPlay 1.3.1** (Windows, C++/mpv/ImGui, `D:\Projects\SyncPlay`).
 Goal: an Android media player that joins the *same* watch-party sessions as the PC
 build, in perfect sync, over the existing relay protocol.
 
@@ -14,28 +14,35 @@ change. Android speaks its wire protocol exactly as-is.
 Everything below is extracted from the Windows source, not guessed. Sources:
 `network/signaling_client.cpp`, `network/signaling_server.cpp`, `sync/sync_manager.cpp`,
 `docs/04-sync-algorithm.md`, `docs/05-signaling-protocol.md`, `docs/02-media-render-pipeline.md`.
-Re-verified against the SyncPlay 1.3.0 tree (constants, wire field names, auth rules and
-the roster/buffering additions all confirmed in source).
+Re-verified against the SyncPlay 1.3.1 tree (host key, `join_error`, `repeat`, `share_flow`
+and the auth rules all confirmed in source).
 
 ### Transport
 - **Plain `ws://`**, WebSocket, JSON **text** frames. No TLS, no WebRTC, no STUN/TURN.
-- Default port **49152**. Host binds `0.0.0.0`.
-- Every message carries `type` and `code`. The server stamps/overwrites `code` on relay.
+- Default port **49152**, then 28252–28254, then any free one. Host binds `0.0.0.0`.
+- Relayed messages carry `type` and `code`. The server stamps `code` with its own lowercase
+  key, so never compare against it. Server-made messages (`peer_update`, `join_error`,
+  `share_flow`) and `ping`/`pong` have no `code`.
 - Binary payloads (voice PCM, file chunks) are **base64 inside the JSON**.
 
 ### Session model
 - Room keyed by a **6-char code** from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`
   (no `0/O/1/I`). One host socket + N guest sockets. `mode` is always `"relay"`.
-- First peer claiming `role:"host"` owns the session; a later host closes the previous one.
+- The server creates the room and a random **host key**. Only a `join` with that key may be
+  host; when the real host reconnects, its previous socket is closed.
+- Unknown codes are refused. Codes ignore letter case on the server; clients send them as typed,
+  because older hosts compare exactly.
+- A room lives until the server stops, even when empty.
 
 ### Message reference (exact field names)
 
 | `type` | Direction | Fields |
 |---|---|---|
-| `join` | client to server | `code`, `role` (`host`/`guest`), `mode` (`"relay"`), `name` |
+| `join` | client to server | `code`, `role` (`host`/`guest`), `mode` (`"relay"`), `name`, `hostKey` (own host client only) |
+| `join_error` | server to client | `reason`: `unknown_code`, `not_host`, `too_many_attempts` |
 | `state` | host to guests | `timestamp` (seconds, **playback position**), `playing`, `speed`, `seq`, `lat` |
 | `file` | host to guests | `size`, `duration`, `hash` |
-| `open_url` | host to guests | `url` (max 2048 chars) |
+| `open_url` | host to guests | `url` (max 2048 chars), `repeat?` (sent again because somebody joined) |
 | `chat` | any to others | `text`, `sender`, `id` |
 | `reaction` | any to others | `emoji` (max 16 bytes) |
 | `buffering` | any to others | `sender`, `active` (never queued offline) |
@@ -44,6 +51,7 @@ the roster/buffering additions all confirmed in source).
 | `share_meta` | sender to others | `id`, `name`, `size`, `totalChunks`, `sender` |
 | `share_chunk` | sender to others | `id`, `index`, `data` (base64) |
 | `share_done` | sender to others | `id`, `sha1?` |
+| `share_flow` | server to sending guest | `paused` (bool) |
 | `relay_voice_start` / `_stop` / `_frame` | peer to peer | `data` (base64 s16/48k/mono PCM) |
 | `peer_update` | server to clients | `host` (bool), `guests` (int), `names` (array), `hostName` |
 
@@ -64,7 +72,9 @@ the roster/buffering additions all confirmed in source).
 
 ### Server authorization rules (mirror these when Android hosts)
 - Only **guests** may send `intent`.
-- Only the **host** may send `file` and `open_url`.
+- Only the **host** may send `state`, `file` and `open_url`.
+- After 10 wrong codes an address is refused for 5 minutes, even with the right code. Peers
+  already inside, and the holder of the host key, are exempt.
 - `ping` is echoed as `pong` even **before** join.
 - `relay_voice_*` requires **at most 1 guest**; routes host to/from that single guest.
 - Fan-out: `state`/`file`/`open_url` host to all guests. `chat`/`reaction`/`share_*`
@@ -77,7 +87,7 @@ the roster/buffering additions all confirmed in source).
 - **Network streams** bypass content hashing: `size = 1`, `hash = "url:<the-url>"`.
 
 ### Deep links
-`syncplay://join?code=<code>&url=<ws-url>` maps to an Android `intent-filter`, auto-joining as guest.
+`syncplay://join?code=<code>&url=<ws-url>` maps to an Android `intent-filter`. It asks before joining.
 
 ---
 
@@ -103,8 +113,8 @@ reconnectBackoff    = 1000 ms, doubling, capped at 10000 ms
 
 ### Guest apply path (`onRelayState`)
 1. Drop if `seq <= lastRemoteSeq`.
-2. **Latency compensation** (only while playing): add `(hostLat + ownHalfRtt) * speed`
-   to `time`, **clamped to at most 1.0 s** added.
+2. **Latency compensation** (only while playing): clamp `hostLat + ownHalfRtt` to
+   0–1 s, **then** multiply by `speed` and add it to `time`.
 3. Record `lastRemoteTime` / `lastRemoteAt`.
 4. Update remote playing/speed bookkeeping (drives UI).
 5. `allowImmediate` = within the 1500 ms post-local-seek window.
@@ -136,8 +146,8 @@ persists for as long as the connection stays slow. On recovery, run exactly one 
 seek to the newest state, extrapolated forward. Also send `buffering: active=true` on
 entry and `false` on exit so other peers can show "X is buffering".
 
-> ExoPlayer mapping: `Player.STATE_BUFFERING` (and `onIsPlayingChanged` with
-> `PLAYBACK_SUPPRESSION`) is the equivalent of mpv's `paused-for-cache`.
+> ExoPlayer has no direct equivalent of mpv's `paused-for-cache`: `STATE_BUFFERING` also
+> follows every seek. See section 9.
 
 **2. Resync immediately after loading a shared URL.** Accepting an `open_url` starts
 playback at 0:00, and a **paused host broadcasts nothing** — so without an explicit
@@ -341,7 +351,8 @@ Where the plan and the code disagree, **the code is what shipped** — see
 | 0 — Skeleton and sync core | **Done** | `SyncEngine`, protocol and codec, JVM-tested |
 | 1 — Guest MVP | **Done** | Join, play, verify, drift-correct, reconnect |
 | 2 — Session experience | **Mostly done** | Chat, reactions, roster, `open_url` consent, resume, subtitle/audio tracks. **yt-dlp not done** |
-| 3 — Hosting from Android | **Done** | Ktor relay, code generation, LAN discovery, invite links |
+| 3 — Hosting from Android | **Done in 2.1.0** | Never worked in 2.0.0: the server start did not return. Now covered by tests over real sockets |
+| Parity with Windows 1.3.1 | **Done in 2.1.0** | Host key, `join_error`, guess limit, `repeat`, `share_flow`, port fallback |
 | 4 — Optional extras | **Not started** | File share, voice, TV/tablet, Chromecast |
 
 Departures from the plan worth recording:
@@ -350,16 +361,28 @@ Departures from the plan worth recording:
   split would have been scaffolding around code that has no independent consumers; the one
   boundary that earns its keep — Android-free sync maths — is the one that exists.
 - **Ktor for the host relay**, rather than hand-rolling RFC 6455 framing. A masking or
-  fragmentation bug would only surface against the real desktop client, which cannot be
-  tested from here.
+  fragmentation bug would only surface against the real desktop client.
 - **Phase 2's yt-dlp resolution is still absent.** The interop note in §6 stands: a host
   sharing a YouTube link is something this build cannot follow.
 
 ### The one thing the plan under-weighted
 
-`docs/04-sync-algorithm.md` maps mpv's `paused-for-cache` onto `Player.STATE_BUFFERING`.
+An early draft of section 2 mapped mpv's `paused-for-cache` onto `Player.STATE_BUFFERING`.
 They are **not** equivalent: ExoPlayer enters that state after *every* seek, including an
 instant one on a local file, while mpv only reports a genuinely starved cache. Taking the
 mapping at face value produced a self-sustaining loop — seek, "stall", catch-up seek,
 "stall" — that reported buffering to every peer forever. The translation now lives in
 `ExoPlayerEngine`, keeping the shared sync core identical to the reference.
+
+
+### Where hosting differs from Windows on purpose
+
+- **The share backlog limit follows the phone's memory.** Windows drops `share_*` for a peer
+  more than 256 MB behind. Many phones give an app 256 MB in total, so the limit here is that
+  or a quarter of the heap, whichever is smaller. Only senders that ignore `share_flow`
+  (Windows 1.3.0 and older) can reach it.
+- **A peer with 4 MB of ordinary messages unread is disconnected.** Windows has no limit.
+- **The host's own client connects over loopback**, not the advertised address. It survives
+  Wi-Fi dropping, and the host key never touches the network.
+- **Guest seeks are broadcast at once.** ExoPlayer reports the target immediately, which
+  `ExoPlayerEngineTest` checks against the real player; mpv has to wait for the seek to land.

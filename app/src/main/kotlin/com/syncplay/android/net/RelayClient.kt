@@ -1,6 +1,7 @@
 package com.syncplay.android.net
 
 import com.syncplay.core.protocol.Incoming
+import com.syncplay.core.protocol.JoinRefusal
 import com.syncplay.core.protocol.MessageCodec
 import com.syncplay.core.protocol.Wire
 import com.syncplay.core.sync.Clock
@@ -18,9 +19,15 @@ import okhttp3.WebSocketListener
 import java.util.concurrent.TimeUnit
 
 sealed interface RelayEvent {
+    /** The server accepted our join. Fired again after every successful reconnect. */
     data object Connected : RelayEvent
+
+    /** The connection dropped or was closed. With [willRetry] it is being reopened. */
     data class Disconnected(val willRetry: Boolean) : RelayEvent
-    data class Failed(val message: String) : RelayEvent
+
+    /** It is over and nothing more will be tried. [message] is for the user. */
+    data class Ended(val message: String) : RelayEvent
+
     data class Received(val message: Incoming) : RelayEvent
 }
 
@@ -28,9 +35,11 @@ sealed interface RelayEvent {
  * WebSocket client for the SyncPlay relay.
  *
  * Ported behaviour from `SignalingClient` on the Windows build:
- *  - outbound frames are **queued** until the socket is connected, joined and has a code
+ *  - an open socket is **not** a joined session. The first `peer_update` is the proof that
+ *    the server accepted us; until then nothing is announced and outbound frames are queued
+ *  - somebody who never got in is told so and left alone; only people who were inside are
+ *    reconnected, backing off 1s, doubling, capped at 10s
  *  - a **generation counter** discards callbacks from a superseded socket after reconnect
- *  - reconnect backs off 1s, doubling, capped at 10s
  *  - `ping` is sent every 2s and never queued, because a replayed stale probe would
  *    corrupt the RTT estimate that latency compensation depends on
  *
@@ -40,10 +49,11 @@ sealed interface RelayEvent {
 class RelayClient(
     private val scope: CoroutineScope,
     private val clock: Clock = Clock.SYSTEM,
+    private val joinTimeoutMs: Long = JOIN_TIMEOUT_MS,
 ) {
 
     private val http = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(joinTimeoutMs, TimeUnit.MILLISECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         // The relay pushes state on its own cadence and may be quiet while paused, so a
         // read timeout would kill a perfectly healthy session.
@@ -58,6 +68,7 @@ class RelayClient(
     private var socket: WebSocket? = null
     private var generation = 0
     private var pingJob: Job? = null
+    private var joinTimeoutJob: Job? = null
     private var reconnectJob: Job? = null
     private var backoffMs = INITIAL_BACKOFF_MS
     private var reconnectAttempts = 0
@@ -67,21 +78,34 @@ class RelayClient(
     private var role: String = Wire.ROLE_GUEST
     private var displayName: String = ""
 
+    /** Our own relay's secret, when hosting. Never logged. */
+    private var hostKey: String? = null
+
     private val pending = ArrayDeque<String>()
 
-    var isConnected: Boolean = false
-        private set
+    /** True while the server has us in the session. */
     var isJoined: Boolean = false
         private set
 
+    /** True once the server has accepted us at any point since [connect]. */
+    private var everJoined = false
+
     private var autoReconnect = false
 
-    fun connect(rawUrl: String, sessionCode: String, name: String, asRole: String = Wire.ROLE_GUEST) {
+    fun connect(
+        rawUrl: String,
+        sessionCode: String,
+        name: String,
+        asRole: String = Wire.ROLE_GUEST,
+        hostKey: String? = null,
+    ) {
         disconnect(notify = false)
         url = normalizeUrl(rawUrl)
         code = Wire.normalizeCode(sessionCode)
-        displayName = name
+        displayName = Wire.truncateName(name)
         role = asRole
+        this.hostKey = hostKey
+        everJoined = false
         autoReconnect = true
         backoffMs = INITIAL_BACKOFF_MS
         reconnectAttempts = 0
@@ -91,20 +115,17 @@ class RelayClient(
     fun disconnect(notify: Boolean = true) {
         autoReconnect = false
         reconnectJob?.cancel(); reconnectJob = null
-        pingJob?.cancel(); pingJob = null
-        generation++
+        // Queued on the socket, so messages already sent still go out first.
         socket?.close(NORMAL_CLOSURE, null)
-        socket = null
-        isConnected = false
-        isJoined = false
+        abandonSocket()
         pending.clear()
-        rtt.reset()
+        hostKey = null
         if (notify) listener?.invoke(RelayEvent.Disconnected(willRetry = false))
     }
 
     /** Queue or send. Ephemeral frames should use [sendEphemeral] instead. */
     fun send(payload: String) {
-        if (!isConnected || !isJoined || code.isEmpty()) {
+        if (!isJoined) {
             pending.addLast(payload)
             return
         }
@@ -113,7 +134,7 @@ class RelayClient(
 
     /** Send only if live; drop otherwise. For frames a replay would corrupt. */
     fun sendEphemeral(payload: String) {
-        if (isConnected && isJoined && code.isNotEmpty()) socket?.send(payload)
+        if (isJoined) socket?.send(payload)
     }
 
     // ------------------------------------------------------------------ internals
@@ -126,37 +147,27 @@ class RelayClient(
         val request = try {
             Request.Builder().url(url).build()
         } catch (e: IllegalArgumentException) {
-            autoReconnect = false
-            listener?.invoke(RelayEvent.Failed("That host address is not valid: $url"))
-            listener?.invoke(RelayEvent.Disconnected(willRetry = false))
+            end("That host address is not valid: $url")
             return
         }
         socket = http.newWebSocket(request, object : WebSocketListener() {
 
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 post(myGeneration) {
-                    isConnected = true
-                    // A successful connection earns a fresh budget: only an unbroken run
-                    // of failures should exhaust the retries.
-                    backoffMs = INITIAL_BACKOFF_MS
-                    reconnectAttempts = 0
-                    sendJoin()
+                    webSocket.send(MessageCodec.join(code, role, Wire.MODE_RELAY, displayName, hostKey))
                     startPinging(myGeneration)
-                    listener?.invoke(RelayEvent.Connected)
                 }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                post(myGeneration) {
-                    val message = MessageCodec.decode(text) ?: return@post
-                    // Pong is consumed here so the RTT estimate is always current, even
-                    // if nothing upstream is listening yet.
-                    if (message is Incoming.Pong) {
-                        rtt.onPong(message.t, clock.nowMillis())
-                        return@post
-                    }
-                    listener?.invoke(RelayEvent.Received(message))
-                }
+                post(myGeneration) { MessageCodec.decode(text)?.let(::onMessage) }
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                // OkHttp reports nothing further until we answer the server's goodbye, so
+                // without this a session closed politely would look alive forever.
+                webSocket.close(NORMAL_CLOSURE, null)
+                post(myGeneration) { handleDrop() }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
@@ -164,12 +175,45 @@ class RelayClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                post(myGeneration) {
-                    listener?.invoke(RelayEvent.Failed(t.message ?: "connection failed"))
-                    handleDrop()
-                }
+                post(myGeneration) { handleDrop() }
             }
         })
+        // Covers the whole way in, not just the TCP connection: something that accepts the
+        // connection and then says nothing would otherwise leave the user waiting forever.
+        joinTimeoutJob = scope.launch {
+            delay(joinTimeoutMs)
+            if (myGeneration == generation && !isJoined) handleDrop()
+        }
+    }
+
+    private fun onMessage(message: Incoming) {
+        when (message) {
+            // Consumed here so the RTT estimate is always current, even if nothing
+            // upstream is listening yet.
+            is Incoming.Pong -> {
+                rtt.onPong(message.t, clock.nowMillis())
+                return
+            }
+            is Incoming.JoinError -> {
+                end(JoinRefusal.message(message.reason, wasIn = everJoined))
+                return
+            }
+            is Incoming.PeerUpdate -> if (!isJoined) onJoined()
+            else -> Unit
+        }
+        listener?.invoke(RelayEvent.Received(message))
+    }
+
+    private fun onJoined() {
+        joinTimeoutJob?.cancel(); joinTimeoutJob = null
+        isJoined = true
+        everJoined = true
+        // Getting in earns a fresh budget: only an unbroken run of failures should exhaust
+        // the retries.
+        backoffMs = INITIAL_BACKOFF_MS
+        reconnectAttempts = 0
+        while (pending.isNotEmpty()) socket?.send(pending.removeFirst())
+        listener?.invoke(RelayEvent.Connected)
     }
 
     /** Runs [block] on the owning thread, dropping callbacks from a superseded socket. */
@@ -180,54 +224,53 @@ class RelayClient(
         }
     }
 
-    private fun handleDrop() {
-        isConnected = false
-        isJoined = false
+    /** Stop listening to the current socket, whatever becomes of it. */
+    private fun abandonSocket() {
+        generation++
         pingJob?.cancel(); pingJob = null
+        joinTimeoutJob?.cancel(); joinTimeoutJob = null
+        socket = null
+        isJoined = false
         rtt.reset()
+    }
 
-        if (!autoReconnect) {
-            listener?.invoke(RelayEvent.Disconnected(willRetry = false))
-            return
+    private fun handleDrop() {
+        socket?.cancel()
+        abandonSocket()
+
+        when {
+            !autoReconnect -> listener?.invoke(RelayEvent.Disconnected(willRetry = false))
+
+            // Never got in: a wrong address or a session that is over. Retrying would only
+            // hide that. Our own relay is on this device, so a host does retry.
+            !everJoined && role == Wire.ROLE_GUEST -> end(JoinRefusal.UNREACHABLE)
+
+            // Give up eventually. Retrying forever keeps the session "active", which keeps
+            // the foreground service and its partial wake lock alive — so a host that simply
+            // went away would quietly drain the battery until the user noticed.
+            reconnectAttempts >= MAX_RECONNECT_ATTEMPTS ->
+                end("Lost the session. The host may have closed it.")
+
+            else -> {
+                listener?.invoke(RelayEvent.Disconnected(willRetry = true))
+                scheduleReconnect()
+            }
         }
-        listener?.invoke(RelayEvent.Disconnected(willRetry = true))
-        scheduleReconnect()
+    }
+
+    private fun end(message: String) {
+        disconnect(notify = false)
+        listener?.invoke(RelayEvent.Ended(message))
     }
 
     private fun scheduleReconnect() {
         reconnectJob?.cancel()
-
-        // Give up eventually. Retrying forever keeps the session "active", which keeps the
-        // foreground service and its partial wake lock alive — so a host that simply went
-        // away would quietly drain the battery until the user noticed.
-        if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-            autoReconnect = false
-            listener?.invoke(
-                RelayEvent.Failed("Lost the session. The host may have closed it.")
-            )
-            listener?.invoke(RelayEvent.Disconnected(willRetry = false))
-            return
-        }
-
         reconnectAttempts++
         val wait = backoffMs
         backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
         reconnectJob = scope.launch {
             delay(wait)
             if (autoReconnect) openSocket()
-        }
-    }
-
-    private fun sendJoin() {
-        socket?.send(MessageCodec.join(code, role, Wire.MODE_RELAY, displayName))
-        isJoined = true
-        flushPending()
-    }
-
-    private fun flushPending() {
-        while (pending.isNotEmpty()) {
-            val next = pending.removeFirst()
-            socket?.send(next)
         }
     }
 
@@ -268,6 +311,9 @@ class RelayClient(
          */
         const val MAX_RECONNECT_ATTEMPTS = 15
         const val PING_INTERVAL_MS = 2_000L
+
+        /** How long one attempt may take to get into the session. */
+        const val JOIN_TIMEOUT_MS = 12_000L
         private const val NORMAL_CLOSURE = 1000
     }
 }

@@ -49,7 +49,12 @@ object MessageCodec {
                 hash = obj.string("hash").orEmpty(),
             )
 
-            Wire.Type.OPEN_URL -> Incoming.OpenUrl(url = obj.string("url").orEmpty())
+            Wire.Type.OPEN_URL -> Incoming.OpenUrl(
+                url = obj.string("url").orEmpty(),
+                repeat = obj.boolean("repeat", false),
+            )
+
+            Wire.Type.JOIN_ERROR -> Incoming.JoinError(reason = obj.string("reason").orEmpty())
 
             Wire.Type.CHAT -> Incoming.Chat(
                 text = obj.string("text").orEmpty(),
@@ -86,13 +91,15 @@ object MessageCodec {
 
     // ---------------------------------------------------------------- encoding
 
-    fun join(code: String, role: String, mode: String, name: String): String =
+    /** [hostKey] is the relay's secret for its own host client. Guests never send one. */
+    fun join(code: String, role: String, mode: String, name: String, hostKey: String? = null): String =
         buildJsonObject {
             put("type", Wire.Type.JOIN)
             put("code", code)
             put("role", role)
             put("mode", mode)
             put("name", name)
+            if (hostKey != null) put("hostKey", hostKey)
         }.toString()
 
     /**
@@ -150,11 +157,13 @@ object MessageCodec {
             put("hash", hash)
         }.toString()
 
-    fun openUrl(code: String, url: String): String =
+    fun openUrl(code: String, url: String, repeat: Boolean = false): String =
         buildJsonObject {
             put("type", Wire.Type.OPEN_URL)
             put("code", code)
             put("url", url)
+            // Left out rather than sent as false, matching the desktop.
+            if (repeat) put("repeat", true)
         }.toString()
 
     fun chat(code: String, text: String, sender: String, id: String): String =

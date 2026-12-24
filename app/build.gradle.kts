@@ -17,8 +17,8 @@ android {
         applicationId = "com.syncplay.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.0.0"
+        versionCode = 3
+        versionName = "2.1.0"
 
         // Required for the instrumented tests in src/androidTest to be runnable at all.
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -36,6 +36,19 @@ android {
         }
         debug {
             isMinifyEnabled = false
+        }
+    }
+
+    testOptions {
+        // Robolectric needs the merged manifest and resources.
+        unitTests.isIncludeAndroidResources = true
+        // It would otherwise fetch the Android runtime with its own downloader, which knows
+        // nothing of the mirrors above. Point it at a folder that already has the jar.
+        providers.gradleProperty("robolectric.deps").orNull?.let { dir ->
+            unitTests.all {
+                it.systemProperty("robolectric.offline", "true")
+                it.systemProperty("robolectric.dependency.dir", dir)
+            }
         }
     }
 
@@ -95,6 +108,11 @@ dependencies {
     // Rolling the RFC 6455 framing by hand was the alternative; a subtle masking or
     // fragmentation bug would only show up against the real desktop client, which cannot
     // be tested from here.
+    // Run on this machine: the relay over real sockets, and ExoPlayer under Robolectric.
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("androidx.test:core:1.6.1")
+
     // Instrumented tests. These need a device or emulator to run; `assembleDebugAndroidTest`
     // at least proves they compile.
     androidTestImplementation(composeBom)

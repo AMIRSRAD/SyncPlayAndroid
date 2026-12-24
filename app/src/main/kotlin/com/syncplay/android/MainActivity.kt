@@ -387,17 +387,15 @@ class MainActivity : ComponentActivity() {
                         inviteError = "That invite link isn't valid. Ask for a new one, " +
                             "or enter the host address and code by hand."
 
-                    // A code-only link, which the desktop produces when the machine that
-                    // copied it is not itself hosting. Reuse the address already entered
-                    // here, mirroring the desktop's own fallback.
+                    // A code-only link. Reuse the address already entered here, mirroring
+                    // the desktop's own fallback.
                     !invite.hasUrl -> {
                         val known = controller.state.value.serverUrl.trim()
                         if (known.isNotEmpty()) {
                             pendingInvite = invite.copy(url = known)
                         } else {
                             inviteError = "That link carries the session code " +
-                                "(${invite.code}) but no host address — the sender wasn't " +
-                                "hosting when they copied it. Enter the host's address " +
+                                "(${invite.code}) but no host address. Enter the host's address " +
                                 "below and the code will be filled in."
                             prefillCode = invite.code
                         }

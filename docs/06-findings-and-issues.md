@@ -185,7 +185,32 @@ destination after the row `memcpy` (mpv writes `bgr0`).
 - ✅ **Crash minidumps**, **startup update check**, **proprietary `LICENSE`**,
   single-sourced version + **release CI**.
 
+- ✅ **Hardening pass (1.3.0)**, each covered by `tests/session_tests.cpp`: malformed
+  messages no longer crash the host; guests cannot send `state` or join as host; a
+  restarted host is followed again (the guest resets its sequence high-water mark);
+  wrong codes are reported; joining elsewhere stops our own server; `config.json` is
+  replaced atomically; UTF-8 paths work everywhere (`PathFromUtf8` / `Utf8FromPath`),
+  including Windows user names outside the ANSI code page; incoming files need consent
+  and transfers are paced.
+
+- ✅ **Fix pass (1.3.1)**, tests in the same file unless noted:
+  - *Host crash when a guest dropped mid-send* — the cause of two real crash dumps (uncaught
+    exception from `rtc::WebSocket::send`). See `SafeSend`.
+  - *Seeking while paused left guests behind* — mpv's `time-pos` still returns the old
+    position right after a seek. State is now sent on `MPV_EVENT_PLAYBACK_RESTART`; after a
+    stream reload it is held until the seek back has landed. (Checked against libmpv
+    directly; not in the test file.)
+  - Passwords with lowercase letters could not be typed in the join box.
+  - Everybody was asked again to open the stream whenever somebody joined.
+  - Hosting again while a stream played did not offer it to guests.
+  - An unreachable or invalid address left a dead session open, or ended the app.
+  - Voice delay built up after a hiccup; one guest's large file could fill the host's memory.
+
 ### Remaining (design decisions, not bugs)
+- **Default port 49152 sits in Windows' dynamic range.** Hyper-V/WSL can reserve blocks of
+  it; hosting then falls back to another port automatically (see 05).
+- **No transport encryption.** Adding it changes the protocol, so the Android app has to
+  ship support at the same time.
 - **#9/#10 voice** — Opus + a lock-free audio queue, if voice quality/CPU matters.
   (Considered and deliberately deferred — bandwidth is fine on LAN.)
 - **#3 plaintext `sessionPassword`** in `config.json` — omit or obfuscate (currently a
@@ -193,5 +218,15 @@ destination after the row `memcpy` (mpv writes `bgr0`).
 - **#7 preferred-interface bind** — binding `0.0.0.0` works; honoring the preferred
   interface for the *bind* (not just the advertised URL) is a behavior change.
 - **Reconcile `SyncPlayDoc.txt`** with reality (it describes an unbuilt WebRTC P2P design).
-- **Single-instance invite handoff** — clicking a `syncplay://` link while the app is
-  already running starts a second instance instead of forwarding to the running one.
+- ~~**Single-instance invite handoff**~~ — **done.** A `syncplay://` link clicked while
+  the app is running is forwarded to the existing instance over `WM_COPYDATA`
+  (`src/main.cpp:1025` finds the existing window and sends `WM_COPYDATA`;
+  `platform/platform.cpp:580` receives it).
+- ~~**Invite links auto-joined without confirmation**~~ — **fixed (1.3.0).** Reported by
+  the Android port. `syncplay://` carries an arbitrary relay URL, and joining hands
+  playback authority (play/pause/seek/speed), chat and the `open_url` prompt to whoever
+  runs it — so any web page or chat message could redirect the player with one click,
+  and on the already-running path silently drop an active session. Now
+  `ParseSyncplayLink` rejects any URL that is not `ws`/`wss`/`http`/`https` or is over
+  2048 bytes, and both entry paths stage the invite behind a consent dialog naming the
+  host and code (warning when it would replace a live session).

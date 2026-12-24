@@ -32,6 +32,7 @@ class HostSyncSessionTest {
         val states = mutableListOf<SentState>()
         val files = mutableListOf<Triple<Long, Double, String>>()
         val urls = mutableListOf<String>()
+        val repeats = mutableListOf<Boolean>()
 
         override fun sendState(time: Double, playing: Boolean, speed: Double, seq: Long, lat: Double) {
             states += SentState(time, playing, speed, seq, lat)
@@ -41,8 +42,9 @@ class HostSyncSessionTest {
             files += Triple(size, duration, hash)
         }
 
-        override fun sendOpenUrl(url: String) {
+        override fun sendOpenUrl(url: String, repeat: Boolean) {
             urls += url
+            repeats += repeat
         }
     }
 
@@ -245,7 +247,65 @@ class HostSyncSessionTest {
         assertTrue(transport.urls.isEmpty(), "a reconnect must not re-prompt for consent")
     }
 
+    @Test
+    fun `only copies sent because somebody joined are marked as repeats`() {
+        setup()
+        host.shareOpenUrl("http://example.com/s.m3u8")
+        host.onRosterUpdate(2, 0.0)
+        host.shareOpenUrl("http://example.com/s.m3u8") // the host opening it again is a new choice
+        assertEquals(listOf(false, true, false), transport.repeats)
+    }
+
+    @Test
+    fun `a paused host's seek is broadcast with the new position`() {
+        setup()
+        player.playing = false
+        player.seek(1_234.5)
+        host.notifyLocalAction(0.0)
+        assertEquals(1_234.5, transport.states.single().time)
+        assertTrue(!transport.states.single().playing)
+
+        // The same when a guest asked for it.
+        host.onIntent("seek", 99.0, 0.0)
+        assertEquals(99.0, transport.states.last().time)
+    }
+
+    @Test
+    fun `reloading the same media does not announce an unknown duration`() {
+        setup()
+        host.setLocalFile(HostFile(1_000L, 0.0, "abc123"))
+        assertTrue(transport.files.isEmpty())
+        // But different media is announced at once, known duration or not.
+        host.setLocalFile(HostFile(2_000L, 0.0, "other"))
+        assertEquals(1, transport.files.size)
+    }
+
     // ---------------------------------------------------------------------- intents
+
+    @Test
+    fun `guest requests are limited to what a player can do`() {
+        setup()
+        host.onIntent("speed", 100.0, 0.0)
+        assertEquals(4.0, player.rate)
+        host.onIntent("speed", -1.0, 0.0)
+        assertEquals(0.25, player.rate)
+        host.onIntent("seek", -5.0, 0.0)
+        assertEquals(0.0, player.time)
+        player.time = 3.0
+        host.onIntent("seek_delta", -10.0, 0.0)
+        assertEquals(0.0, player.time)
+    }
+
+    @Test
+    fun `guest requests that are not numbers are ignored`() {
+        setup()
+        for (bad in listOf(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)) {
+            for (action in listOf("seek", "seek_delta", "speed")) host.onIntent(action, bad, 0.0)
+        }
+        assertEquals(10.0, player.time)
+        assertEquals(1.0, player.rate)
+        assertTrue(transport.states.isEmpty())
+    }
 
     @Test
     fun `guest intents drive the host player and rebroadcast`() {

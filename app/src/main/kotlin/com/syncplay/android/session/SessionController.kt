@@ -15,6 +15,8 @@ import com.syncplay.android.net.RelayEvent
 import com.syncplay.core.protocol.ChatFallback
 import com.syncplay.core.protocol.Incoming
 import com.syncplay.core.protocol.MessageCodec
+import com.syncplay.core.protocol.Roster
+import com.syncplay.core.protocol.StreamOffers
 import com.syncplay.core.protocol.Wire
 import com.syncplay.core.sync.GuestSyncSession
 import com.syncplay.core.sync.HostFile
@@ -91,6 +93,9 @@ class SessionController(
 
     private val resumeStore = ResumeStore(context)
 
+    /** Which stream links the user has already been asked about in this session. */
+    private val streamOffers = StreamOffers()
+
     private val hostServer = HostServer(scope)
     private var isHosting = false
 
@@ -114,8 +119,8 @@ class SessionController(
                 relay.send(MessageCodec.file(_state.value.sessionCode, size, duration, hash))
             }
 
-            override fun sendOpenUrl(url: String) {
-                relay.send(MessageCodec.openUrl(_state.value.sessionCode, url))
+            override fun sendOpenUrl(url: String, repeat: Boolean) {
+                relay.send(MessageCodec.openUrl(_state.value.sessionCode, url, repeat))
             }
         },
     )
@@ -166,24 +171,27 @@ class SessionController(
         // host loop broadcasting, the guest loop applying corrections, fighting each other.
         if (isHosting) stopHosting()
         val normalizedCode = Wire.normalizeCode(code)
+        val nick = Wire.truncateName(nickname)
+        streamOffers.forget()
         _state.update {
             it.copy(
                 connection = ConnectionState.CONNECTING,
                 serverUrl = url.trim(),
                 sessionCode = normalizedCode,
-                nickname = nickname.trim(),
+                nickname = nick,
                 errorMessage = null,
                 chat = emptyList(),
                 peers = emptyList(),
                 bufferingPeers = emptySet(),
                 hostFile = null,
                 verification = Verification.NoHostInfo,
+                pendingUrl = null,
             )
         }
         guest.sessionActive = true
         guest.reset()
         lastAnnouncedPlaying = null
-        relay.connect(url.trim(), normalizedCode, nickname.trim(), Wire.ROLE_GUEST)
+        relay.connect(url.trim(), normalizedCode, nick, Wire.ROLE_GUEST)
     }
 
     /**
@@ -221,8 +229,9 @@ class SessionController(
             }
 
             val url = "ws://$address:${hostServer.boundPort}"
-            val code = Wire.generateCode()
-            val nick = nickname.trim().ifEmpty { Wire.ANONYMOUS_HOST }
+            val room = hostServer.createRoom()
+            val code = room.code
+            val nick = Wire.truncateName(nickname).ifEmpty { Wire.ANONYMOUS_HOST }
 
             isHosting = true
             hostSync.reset()
@@ -244,7 +253,12 @@ class SessionController(
                 )
             }
             announceLocalFileToGuests()
-            relay.connect(url, code, nick, Wire.ROLE_HOST)
+            // The reset above forgot it, but a stream opened earlier is still what new
+            // guests need to open.
+            activeStreamUrl?.let(hostSync::shareOpenUrl)
+            // Over loopback, not the advertised address: our own link then survives Wi-Fi
+            // dropping, and the host key never touches the network.
+            relay.connect("ws://127.0.0.1:${hostServer.boundPort}", code, nick, Wire.ROLE_HOST, room.hostKey)
         }
     }
 
@@ -273,7 +287,8 @@ class SessionController(
         guest.sessionActive = false
         guest.transportConnected = false
         guest.reset()
-        activeStreamUrl = null
+        streamOffers.forget()
+        // activeStreamUrl stays: it says what the player holds, not which session we are in.
         _state.update {
             it.copy(
                 connection = ConnectionState.IDLE,
@@ -371,6 +386,10 @@ class SessionController(
     }
 
     fun openStreamUrl(url: String) {
+        // A file still being inspected no longer matters, and must not leave broadcasts
+        // suppressed behind it.
+        inspectJob?.cancel()
+        hostSync.stateBroadcastSuppressed = false
         currentUri = Uri.parse(url)
         activeStreamUrl = url
         localSource = null
@@ -539,7 +558,8 @@ class SessionController(
      */
     fun sendReaction(emoji: String) {
         val code = _state.value.sessionCode
-        if (code.isNotEmpty()) relay.send(MessageCodec.reaction(code, emoji))
+        // Not queued while offline: old emoji must not replay after a reconnect.
+        if (code.isNotEmpty()) relay.sendEphemeral(MessageCodec.reaction(code, emoji))
         _reactions.tryEmit(emoji)
     }
 
@@ -568,6 +588,7 @@ class SessionController(
             }
 
             is RelayEvent.Disconnected -> {
+                val wasConnected = _state.value.connection == ConnectionState.CONNECTED
                 guest.transportConnected = false
                 // Latching this would let the host keep "sending" into a dead socket and
                 // then replay a stale position the moment the connection returns.
@@ -579,17 +600,17 @@ class SessionController(
                         bufferingPeers = emptySet(),
                     )
                 }
-                if (event.willRetry) addSystemMessage("Connection lost — reconnecting")
+                // Once per drop, not once per failed attempt.
+                if (event.willRetry && wasConnected) addSystemMessage("Connection lost — reconnecting")
             }
 
-            is RelayEvent.Failed -> {
+            is RelayEvent.Ended -> {
+                leave()
                 _state.update {
-                    it.copy(
-                        connection = if (it.connection == ConnectionState.CONNECTED)
-                            ConnectionState.RECONNECTING else ConnectionState.FAILED,
-                        errorMessage = event.message,
-                    )
+                    it.copy(connection = ConnectionState.FAILED, errorMessage = event.message)
                 }
+                // The error shows on the home screen; this reaches somebody who is watching.
+                addSystemMessage(event.message)
             }
 
             is RelayEvent.Received -> onMessage(event.message)
@@ -598,9 +619,7 @@ class SessionController(
 
     private fun onMessage(message: Incoming) {
         when (message) {
-            // The host is the authority and never follows a peer. The relay does not
-            // restrict `state`, so a guest can legitimately emit one — without this guard
-            // any guest could seize the host's playhead.
+            // The host is the authority and never follows a peer.
             is Incoming.State -> if (!isHosting) {
                 guest.onRelayState(
                     time = message.time,
@@ -618,7 +637,7 @@ class SessionController(
             }
 
             is Incoming.OpenUrl -> {
-                if (message.url.isNotEmpty() && message.url.length <= Wire.MAX_URL_LENGTH) {
+                if (!isHosting && streamOffers.shouldPrompt(message)) {
                     _state.update { it.copy(pendingUrl = message.url) }
                 }
             }
@@ -659,8 +678,10 @@ class SessionController(
             is Incoming.PeerUpdate -> {
                 if (isHosting) {
                     hostSync.onRosterUpdate(message.guests, relay.rtt.halfRttSeconds())
+                } else {
+                    guest.onHostPresence(message.host)
                 }
-                val roster = buildRoster(message)
+                val roster = Roster.others(message, effectiveNickname(), isHosting)
                 val previous = _state.value.peers
                 previous.filterNot { it in roster }.forEach { addSystemMessage("$it left") }
                 roster.filterNot { it in previous }.forEach { addSystemMessage("$it joined") }
@@ -688,30 +709,9 @@ class SessionController(
                 }
             }
 
-            is Incoming.Pong, is Incoming.Ignored -> Unit
+            // Pong and JoinError are dealt with by RelayClient.
+            is Incoming.Pong, is Incoming.JoinError, is Incoming.Ignored -> Unit
         }
-    }
-
-    /**
-     * The roster as seen from here: the host plus every other guest.
-     *
-     * `names` includes us, so exactly one matching entry is dropped — removing every
-     * match would hide a peer who happens to share our nickname.
-     */
-    private fun buildRoster(update: Incoming.PeerUpdate): List<String> {
-        val self = effectiveNickname()
-        val roster = mutableListOf<String>()
-        if (update.host) roster += update.hostName.ifEmpty { Wire.ANONYMOUS_HOST }
-        var selfSkipped = false
-        for (name in update.names) {
-            val label = name.ifEmpty { Wire.ANONYMOUS_PEER }
-            if (!selfSkipped && label == self) {
-                selfSkipped = true
-                continue
-            }
-            roster += label
-        }
-        return roster
     }
 
     // ------------------------------------------------------------------ internals

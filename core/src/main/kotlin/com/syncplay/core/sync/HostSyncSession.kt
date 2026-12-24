@@ -9,7 +9,9 @@ data class HostFile(val size: Long, val duration: Double, val hash: String)
 interface HostTransport {
     fun sendState(time: Double, playing: Boolean, speed: Double, seq: Long, lat: Double)
     fun sendFile(size: Long, duration: Double, hash: String)
-    fun sendOpenUrl(url: String)
+
+    /** @param repeat true when this copy is only for somebody who just joined */
+    fun sendOpenUrl(url: String, repeat: Boolean)
 }
 
 /**
@@ -121,6 +123,11 @@ class HostSyncSession(
     fun setLocalFile(file: HostFile?) {
         if (file != null && (file.size <= 0 || file.hash.isEmpty())) return
         val previous = localFile
+        // Reloading the same media (a subtitle change, say) makes its duration briefly
+        // unknown. Announcing that would fail every guest's match until it came back.
+        if (file != null && previous != null && file.duration <= 0 && previous.duration > 0 &&
+            file.size == previous.size && file.hash == previous.hash
+        ) return
         localFile = file
         if (file != null && !file.hash.startsWith(URL_HASH_PREFIX)) shareUrl = null
 
@@ -130,7 +137,7 @@ class HostSyncSession(
     /** Remember and announce a stream the host has opened, so guests can be offered it. */
     fun shareOpenUrl(url: String) {
         shareUrl = url
-        if (transportReady && guestCount > 0) transport.sendOpenUrl(url)
+        if (transportReady && guestCount > 0) transport.sendOpenUrl(url, repeat = false)
     }
 
     fun clearShareUrl() {
@@ -167,7 +174,9 @@ class HostSyncSession(
 
         sendFileInfo()
         if (guests > previous) {
-            shareUrl?.let { transport.sendOpenUrl(it) }
+            // One guest cannot be addressed alone, so everybody gets this copy; the flag
+            // lets those who were already asked ignore it.
+            shareUrl?.let { transport.sendOpenUrl(it, repeat = true) }
             sendStateNow(latencySeconds)
         }
     }
@@ -186,6 +195,9 @@ class HostSyncSession(
      *
      * `seek_delta` is relative to the **host's** playhead, not the requesting guest's —
      * the guest may be drifting, and its idea of "back ten seconds" is not authoritative.
+     *
+     * [value] comes straight off the network: NaN and infinity are ignored, and the rest is
+     * limited to what a player can do.
      */
     fun onIntent(action: String, value: Double, latencySeconds: Double) {
         if (!allowGuestControl) return
@@ -194,11 +206,22 @@ class HostSyncSession(
         when (action.trim().lowercase()) {
             INTENT_PLAY -> player.play()
             INTENT_PAUSE -> player.pause()
-            INTENT_SEEK -> player.seek(value)
-            INTENT_SEEK_DELTA -> player.seek(player.currentTime() + value)
-            INTENT_SPEED -> player.setSpeed(value)
+            INTENT_SEEK -> {
+                if (!value.isFinite()) return
+                player.seek(value.coerceAtLeast(0.0))
+            }
+            INTENT_SEEK_DELTA -> {
+                if (!value.isFinite()) return
+                player.seek((player.currentTime() + value).coerceAtLeast(0.0))
+            }
+            INTENT_SPEED -> {
+                if (!value.isFinite()) return
+                player.setSpeed(value.coerceIn(MIN_SPEED, MAX_SPEED))
+            }
             else -> return
         }
+        // The player reports a seek's target at once, so this already carries the new
+        // position. The desktop has to wait for mpv's seek to land first.
         sendStateNow(latencySeconds)
     }
 
@@ -206,6 +229,10 @@ class HostSyncSession(
         const val SEND_INTERVAL_MS = 1_500L
         const val DURATION_RESEND_EPSILON = 0.5
         const val URL_HASH_PREFIX = "url:"
+
+        /** Speeds a guest may ask for, matching the desktop. */
+        const val MIN_SPEED = 0.25
+        const val MAX_SPEED = 4.0
 
         private const val INTENT_PLAY = "play"
         private const val INTENT_PAUSE = "pause"

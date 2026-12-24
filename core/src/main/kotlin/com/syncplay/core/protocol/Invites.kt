@@ -3,10 +3,9 @@
 /**
  * A session invite.
  *
- * [url] may be empty, and that is a normal link rather than a broken one: the desktop only
- * appends `&url=` when its own relay is running, so a link copied from a machine that is
- * itself a guest carries the code alone. The joiner supplies the address in that case,
- * exactly as the desktop does by falling back to its own server field.
+ * [url] may be empty: the format allows a link that carries the code alone. The joiner
+ * supplies the address in that case, exactly as the desktop does by falling back to its own
+ * server field.
  */
 data class Invite(val code: String, val url: String) {
     val hasUrl: Boolean get() = url.isNotEmpty()
@@ -104,8 +103,7 @@ object Invites {
         }
 
         if (code.isEmpty()) return null
-        // A URL that is present must be usable. Absent is a different thing — the desktop
-        // omits it whenever the copying machine is not itself hosting — and the caller
+        // A URL that is present must be usable. Absent is a different thing, and the caller
         // resolves that by falling back to the address already known.
         if (sawUrlKey && url.isEmpty()) return null
         if (url.isNotEmpty() && !isAcceptableRelayUrl(url)) return null

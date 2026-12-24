@@ -31,12 +31,21 @@ object Wire {
         const val PING = "ping"
         const val PONG = "pong"
         const val PEER_UPDATE = "peer_update"
+        const val JOIN_ERROR = "join_error"
+        const val SHARE_FLOW = "share_flow"
         const val SHARE_META = "share_meta"
         const val SHARE_CHUNK = "share_chunk"
         const val SHARE_DONE = "share_done"
         const val RELAY_VOICE_START = "relay_voice_start"
         const val RELAY_VOICE_STOP = "relay_voice_stop"
         const val RELAY_VOICE_FRAME = "relay_voice_frame"
+    }
+
+    /** Values of `join_error.reason`. */
+    object JoinError {
+        const val UNKNOWN_CODE = "unknown_code"
+        const val NOT_HOST = "not_host"
+        const val TOO_MANY_ATTEMPTS = "too_many_attempts"
     }
 
     object Intent {
@@ -61,14 +70,16 @@ object Wire {
         code.length == CODE_LENGTH && code.all { it in CODE_ALPHABET }
 
     /**
-     * Trim only — deliberately **not** upper-cased.
+     * The code as a *client* sends it: trimmed, and otherwise exactly as typed.
      *
-     * The relay compares codes byte-for-byte after trimming (`signaling_server.cpp`, the
-     * `join` branch), and a session can carry arbitrary extra codes as aliases, including
-     * a lower-case session password. Upper-casing here would silently address a different
-     * session, so `abc123` and `ABC123` must stay distinct exactly as they are upstream.
+     * Servers from 1.3.1 on ignore letter case, but older Windows hosts compare exactly,
+     * and a session password can be lower-case. Changing the case here would lock users
+     * out of those.
      */
     fun normalizeCode(raw: String): String = raw.trim()
+
+    /** The code as a *server* looks it up: trimmed and case-insensitive. */
+    fun codeKey(raw: String): String = raw.trim().lowercase()
 
     /**
      * Build the invite link the desktop's "Copy Session Link" produces.
@@ -126,6 +137,12 @@ object Wire {
         var end = trimmed.length
         while (end > 0) {
             val candidate = trimmed.substring(0, end)
+            // Half a surrogate pair encodes as a one-byte "?", which would pass the length
+            // check and leave a broken character where an emoji was cut.
+            if (candidate.last().isHighSurrogate()) {
+                end--
+                continue
+            }
             if (candidate.toByteArray(Charsets.UTF_8).size <= MAX_NAME_BYTES) return candidate
             end--
         }

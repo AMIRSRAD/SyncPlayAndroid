@@ -1,11 +1,14 @@
 package com.syncplay.android.net
 
 import com.syncplay.core.protocol.Wire
+import com.syncplay.core.sync.Clock
 import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.ApplicationEngine
 import io.ktor.server.engine.embeddedServer
+import io.ktor.server.plugins.origin
 import io.ktor.server.routing.routing
+import io.ktor.server.websocket.DefaultWebSocketServerSession
 import io.ktor.server.websocket.WebSockets
 import io.ktor.server.websocket.webSocket
 import io.ktor.websocket.CloseReason
@@ -14,11 +17,13 @@ import io.ktor.websocket.close
 import io.ktor.websocket.readText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.consumeEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -27,28 +32,51 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.net.NetworkInterface
-import java.util.concurrent.atomic.AtomicLong
+import java.security.MessageDigest
+import java.security.SecureRandom
+import kotlin.random.asKotlinRandom
 
 /**
  * The relay, reimplemented from `network/signaling_server.cpp`.
  *
- * It is deliberately dumb: it keeps a peer map and a session map, stamps `code` onto
- * relayed frames, and fans them out by sender role. It knows nothing about playback —
- * even when this device is hosting, the host participates by connecting to this server as
- * an ordinary WebSocket client, exactly as the desktop build does. That keeps one code
- * path for sync whichever side is in charge.
+ * It is deliberately dumb: it keeps a peer list and a room map, stamps `code` onto relayed
+ * frames, and fans them out by sender role. It knows nothing about playback — even when
+ * this device is hosting, the host participates by connecting to this server as an
+ * ordinary WebSocket client, exactly as the desktop build does. That keeps one code path
+ * for sync whichever side is in charge.
  *
- * All map mutation and fan-out happens under [lock], reproducing the single-threaded
- * event queue upstream. On a LAN with a handful of peers, holding the lock across the
- * sends costs nothing and buys the same global ordering the C++ relies on.
+ * Every map and queue is touched only under [lock], and nothing suspends while holding it:
+ * routing a message just appends to each target's [PeerOutbox]. One writer coroutine per
+ * peer does the sending, so messages to a peer stay in order and a slow or dead peer
+ * delays nobody else.
  */
-class HostServer(private val scope: CoroutineScope) {
+class HostServer(
+    private val scope: CoroutineScope,
+    private val clock: Clock = Clock.SYSTEM,
+    private val maxShareBacklog: Long = defaultShareBacklog(),
+    /** Tests listen on loopback only, which needs no firewall permission. */
+    private val bindAddress: String = "0.0.0.0",
+) {
+
+    /**
+     * A room this device hosts.
+     *
+     * Not a data class on purpose: [hostKey] is a secret, and a generated `toString` would
+     * print it. It must never be logged, shown, or put in a link.
+     */
+    class HostedRoom(val code: String, val hostKey: String)
 
     private var engine: ApplicationEngine? = null
-    private val lock = Mutex()
-    private val peers = mutableMapOf<Long, Peer>()
-    private val sessions = mutableMapOf<String, Room>()
-    private val ids = AtomicLong(0)
+    private var stopping: Job? = null
+
+    private val lock = Any()
+    private val peers = mutableSetOf<Peer>()
+
+    /** Keyed by [Wire.codeKey]. Rooms exist from [createRoom] until [stop], even if empty. */
+    private val rooms = mutableMapOf<String, Room>()
+
+    /** Wrong codes per remote address. */
+    private val wrongCodes = mutableMapOf<String, WrongCodes>()
 
     /** The port actually bound, or 0 when not running. */
     @Volatile
@@ -57,46 +85,37 @@ class HostServer(private val scope: CoroutineScope) {
 
     val isRunning: Boolean get() = boundPort > 0
 
-    private class Peer(
-        val id: Long,
-        val socket: io.ktor.server.websocket.DefaultWebSocketServerSession,
-        var code: String = "",
-        var role: String = "",
-        var name: String = "",
-    )
+    private inner class Peer(val socket: DefaultWebSocketServerSession, val address: String) {
+        var room: Room? = null
+        var role: String = ""
+        var name: String = ""
+        var sharePaused = false
+        val outbox = PeerOutbox(maxShareBacklog)
+        val wakeWriter = Channel<Unit>(Channel.CONFLATED)
+    }
 
-    private class Room {
+    private class Room(val key: String, val hostKey: String) {
         var host: Peer? = null
         val guests = mutableListOf<Peer>()
-        val codes = mutableListOf<String>()
     }
+
+    private class WrongCodes(var count: Int = 0, var lastAt: Long = 0)
 
     /**
      * Bind and start serving.
      *
      * [preferredPort] is tried first so the advertised URL matches what people expect to
-     * type; a busy port falls back to an OS-assigned one rather than failing outright,
-     * since the port travels in the invite link anyway.
+     * type, then the desktop's fallback ports, then whatever is free. Links must use
+     * [boundPort], which may differ from the one asked for.
      */
     suspend fun start(preferredPort: Int = Wire.DEFAULT_PORT): Boolean = withContext(Dispatchers.IO) {
         // Binding a socket and tearing down an engine both block; this is called from the
         // main thread, where a busy port would otherwise stall the UI.
         stop()
-        for (candidate in intArrayOf(preferredPort, 0)) {
-            val started = runCatching {
-                embeddedServer(CIO, port = candidate, host = BIND_ADDRESS) {
-                    install(WebSockets) {
-                        // A share_chunk is 128 KiB base64-encoded inside JSON, so frames
-                        // of roughly 176 KB are routine. The stock limit would sever a
-                        // file transfer mid-stream.
-                        maxFrameSize = MAX_FRAME_BYTES
-                    }
-                    routing {
-                        // Any path: the desktop client dials the bare origin.
-                        webSocket("/{...}") { serve(this) }
-                    }
-                }.also { it.start(wait = false) }
-            }.getOrNull() ?: continue
+        // Until the previous run has let go of its port, binding it again would fail.
+        stopping?.join()
+        for (candidate in listOf(preferredPort) + FALLBACK_PORTS + 0) {
+            val started = runCatching { launchEngine(candidate) }.getOrNull() ?: continue
 
             val actual = runCatching {
                 started.resolvedConnectors().firstOrNull()?.port ?: 0
@@ -113,30 +132,66 @@ class HostServer(private val scope: CoroutineScope) {
     }
 
     /**
-     * Tear the relay down.
-     *
-     * The maps are cleared under [lock] like every other mutation — clearing them from the
-     * caller's thread while a Ktor handler is mid-fan-out is a data race on a plain
-     * `mutableMapOf`, and the crash would land in an unrelated coroutine.
+     * Deliberately outside any coroutine. Called from within one, `embeddedServer` resolves
+     * to an overload that makes the server a child of it, and [start] would then wait for
+     * the server to stop instead of returning.
+     */
+    private fun launchEngine(port: Int): ApplicationEngine =
+        embeddedServer(CIO, port = port, host = bindAddress) {
+            install(WebSockets) {
+                // Older desktops send 128 KiB chunks, base64-encoded inside JSON, so frames
+                // of roughly 176 KB are routine. The stock limit would sever a file transfer
+                // mid-stream.
+                maxFrameSize = MAX_FRAME_BYTES
+            }
+            routing {
+                // Any path: the desktop client dials the bare origin.
+                webSocket("/{...}") { serve(this) }
+            }
+        }.also { it.start(wait = false) }
+
+    /**
+     * Open a room for this device to host. Codes the server did not create are refused, so
+     * nobody can join before this is called.
+     */
+    fun createRoom(): HostedRoom = synchronized(lock) {
+        var code: String
+        do {
+            // The code is the only thing keeping strangers out, so not a predictable one.
+            code = Wire.generateCode(secureRandom.asKotlinRandom())
+        } while (Wire.codeKey(code) in rooms)
+
+        val secret = ByteArray(HOST_KEY_BYTES).also(secureRandom::nextBytes)
+        val hostKey = secret.joinToString("") { "%02x".format(it) }
+        rooms[Wire.codeKey(code)] = Room(Wire.codeKey(code), hostKey)
+        HostedRoom(code, hostKey)
+    }
+
+    /**
+     * Tear the relay down. State is gone when this returns; only releasing the port carries
+     * on in the background, and [start] waits for that.
      */
     fun stop() {
         val running = engine ?: return
         engine = null
         boundPort = 0
-        scope.launch {
-            lock.withLock {
-                peers.clear()
-                sessions.clear()
-            }
-            withContext(Dispatchers.IO) { runCatching { running.stop(0, 500) } }
+        val connected = synchronized(lock) {
+            rooms.clear()
+            wrongCodes.clear()
+            peers.toList().also { peers.clear() }
+        }
+        stopping = scope.launch(Dispatchers.IO) {
+            connected.forEach { it.socket.cancel() }
+            runCatching { running.stop(0, 500) }
         }
     }
 
     // ------------------------------------------------------------------ connection
 
-    private suspend fun serve(socket: io.ktor.server.websocket.DefaultWebSocketServerSession) {
-        val peer = Peer(ids.incrementAndGet(), socket)
-        lock.withLock { peers[peer.id] = peer }
+    private suspend fun serve(socket: DefaultWebSocketServerSession) {
+        val peer = Peer(socket, socket.call.request.origin.remoteAddress)
+        synchronized(lock) { peers += peer }
+        val writer = socket.launch(Dispatchers.IO) { writeTo(peer) }
         try {
             socket.incoming.consumeEach { frame ->
                 // Only text frames carry meaning: the desktop registers no binary handler
@@ -149,154 +204,242 @@ class HostServer(private val scope: CoroutineScope) {
         } catch (_: Throwable) {
             // A dropped connection is ordinary; the disconnect path below handles it.
         } finally {
+            writer.cancel()
             onDisconnect(peer)
         }
     }
 
-    private suspend fun onText(peer: Peer, text: String) {
+    /** The only place that writes to [peer]'s socket. */
+    private suspend fun writeTo(peer: Peer) {
+        try {
+            while (true) {
+                val item = synchronized(lock) { peer.outbox.next() }
+                if (item == null) {
+                    peer.wakeWriter.receive()
+                    continue
+                }
+                peer.socket.send(Frame.Text(true, item.bytes))
+                // The WebSocket layer has a queue of its own. Waiting for each share message
+                // to leave it is what lets a pause overtake the rest of a transfer.
+                if (item.isShare) peer.socket.flush()
+                synchronized(lock) {
+                    peer.outbox.written(item)
+                    if (item.isShare) resumeSharesIfCaughtUp()
+                }
+            }
+        } catch (_: Exception) {
+            // Unblocks the reader too, if the connection broke without it noticing.
+            peer.socket.cancel()
+        }
+    }
+
+    private fun onText(peer: Peer, text: String) {
         val obj = runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return
-        // A non-string `type` must be treated as absent rather than trusted. Upstream this
-        // throws out of the event loop, which is a remote crash; here it is just ignored.
+        // A non-string `type` is treated as absent rather than trusted.
         val type = obj.str("type") ?: return
 
-        // Answered before any join check, so a client can measure RTT before joining.
-        // Note it carries no `code`, and the reply echoes every other field verbatim.
-        if (type == Wire.Type.PING) {
-            val pong = JsonObject(obj.toMutableMap().apply { put("type", JsonPrimitive(Wire.Type.PONG)) })
-            peer.socket.trySendText(pong.toString())
-            return
+        synchronized(lock) {
+            // Already displaced or shut down; the socket is only waiting to close.
+            if (peer !in peers) return
+            when (type) {
+                // Answered before any join check, so a client can measure RTT before
+                // joining. It carries no `code`, and every other field is echoed verbatim.
+                Wire.Type.PING ->
+                    send(peer, JsonObject(obj + ("type" to JsonPrimitive(Wire.Type.PONG))))
+                Wire.Type.JOIN -> onJoin(peer, obj)
+                else -> relay(peer, type, obj)
+            }
         }
-
-        if (type == Wire.Type.JOIN) {
-            onJoin(peer, obj)
-            return
-        }
-
-        lock.withLock { relay(peer, type, obj) }
     }
 
-    private suspend fun onJoin(peer: Peer, obj: JsonObject) {
-        // Trim only. Codes are compared byte-for-byte and a session may be addressed by an
-        // arbitrary alias, so case must survive.
-        val code = (obj.str("code") ?: "").trim()
+    // ------------------------------------------------- joining (all under the lock)
+
+    private fun onJoin(peer: Peer, obj: JsonObject) {
+        val key = Wire.codeKey(obj.str("code") ?: "")
         val role = (obj.str("role") ?: "").trim().lowercase()
-        val name = Wire.truncateName(obj.str("name") ?: "")
+        if (key.isEmpty() || (role != Wire.ROLE_HOST && role != Wire.ROLE_GUEST)) return
 
-        if (code.isEmpty() || (role != Wire.ROLE_HOST && role != Wire.ROLE_GUEST)) return
+        val room = rooms[key]
+        val isOwnHost = role == Wire.ROLE_HOST && room != null &&
+            sameSecret(obj.str("hostKey") ?: "", room.hostKey)
 
-        lock.withLock {
-            val room = sessions.getOrPut(code) { Room().apply { codes += code } }
+        // Refused even with the right code, or a guesser would still learn it. Somebody
+        // already inside (renaming, say) is not guessing.
+        if (peer.room == null && !isOwnHost && isBlocked(peer.address)) {
+            return refuse(peer, Wire.JoinError.TOO_MANY_ATTEMPTS)
+        }
+        if (room == null) {
+            recordWrongCode(peer.address)
+            return refuse(peer, Wire.JoinError.UNKNOWN_CODE)
+        }
+        if (role == Wire.ROLE_HOST && !isOwnHost) return refuse(peer, Wire.JoinError.NOT_HOST)
 
-            if (role == Wire.ROLE_HOST) {
-                val previous = room.host
-                room.host = peer
-                // Last writer wins, and the displaced host is closed. Its own close event
-                // must not clear the slot — by then it no longer owns it.
-                if (previous != null && previous.id != peer.id) previous.socket.tryClose()
-            } else {
-                if (room.guests.none { it.id == peer.id }) room.guests += peer
-            }
+        if (peer.room != null && (peer.room !== room || peer.role != role)) leaveRoom(peer)
 
-            peer.code = code
-            peer.role = role
-            peer.name = name
+        if (role == Wire.ROLE_HOST) {
+            // The real host coming back before its old connection was noticed as dead.
+            room.host?.takeIf { it !== peer }?.let(::disconnect)
+            room.host = peer
+        } else if (peer !in room.guests) {
+            room.guests += peer
+        }
+        peer.room = room
+        peer.role = role
+        peer.name = Wire.truncateName(obj.str("name") ?: "")
+        sendPeerUpdate(room)
+    }
 
-            sendPeerUpdate(room)
+    private fun refuse(peer: Peer, reason: String) = send(
+        peer,
+        buildJsonObject {
+            put("type", Wire.Type.JOIN_ERROR)
+            put("reason", reason)
+        },
+    )
+
+    private fun isBlocked(address: String): Boolean {
+        val record = wrongCodes[address] ?: return false
+        if (clock.nowMillis() - record.lastAt > WRONG_CODE_WINDOW_MS) {
+            wrongCodes.remove(address)
+            return false
+        }
+        return record.count >= MAX_WRONG_CODES
+    }
+
+    private fun recordWrongCode(address: String) {
+        val now = clock.nowMillis()
+        if (wrongCodes.size > 1024) {
+            wrongCodes.values.removeAll { now - it.lastAt > WRONG_CODE_WINDOW_MS }
+        }
+        wrongCodes.getOrPut(address) { WrongCodes() }.apply {
+            count++
+            lastAt = now
         }
     }
 
-    private suspend fun onDisconnect(peer: Peer) {
-        lock.withLock {
-            peers.remove(peer.id)
-            if (peer.code.isEmpty()) return@withLock
+    private fun onDisconnect(peer: Peer) = synchronized(lock) {
+        if (!peers.remove(peer)) return@synchronized
+        leaveRoom(peer)
+        // It may have been the one everybody was waiting for.
+        resumeSharesIfCaughtUp()
+    }
 
-            val room = sessions[peer.code] ?: return@withLock
-            if (room.host?.id == peer.id) room.host = null
-            room.guests.removeAll { it.id == peer.id }
+    /**
+     * The room itself stays, even when this empties it: unknown codes are refused, so
+     * dropping it would lock the host out after a brief disconnect.
+     */
+    private fun leaveRoom(peer: Peer) {
+        val room = peer.room ?: return
+        peer.room = null
+        if (room.host === peer) room.host = null
+        room.guests.remove(peer)
+        // The only signal of a departure is the roster shrinking; there is no leave message
+        // and the update does not say who left.
+        sendPeerUpdate(room)
+    }
 
-            if (room.host == null && room.guests.isEmpty()) {
-                // Drop every alias that addressed this room, not just the one used here.
-                room.codes.forEach { sessions.remove(it) }
-                return@withLock
+    /** Forget [peer] now and close its socket in the background. */
+    private fun disconnect(peer: Peer) {
+        peers.remove(peer)
+        peer.room?.let { room ->
+            if (room.host === peer) room.host = null
+            room.guests.remove(peer)
+        }
+        peer.room = null
+        scope.launch(Dispatchers.IO) {
+            // A dead connection cannot take a goodbye, so don't wait long for it.
+            withTimeoutOrNull(1_000) {
+                runCatching { peer.socket.close(CloseReason(CloseReason.Codes.NORMAL, "replaced")) }
             }
-            // The only signal of a departure is the roster shrinking; there is no leave
-            // message and the update does not say who left.
-            sendPeerUpdate(room)
+            peer.socket.cancel()
         }
     }
 
-    // ---------------------------------------------------------------------- routing
+    // --------------------------------------------------- routing (all under the lock)
 
-    private suspend fun relay(sender: Peer, type: String, obj: JsonObject) {
-        if (sender.code.isEmpty()) return
-        val room = sessions[sender.code] ?: return
+    private fun relay(sender: Peer, type: String, obj: JsonObject) {
+        val room = sender.room ?: return
+        val fromHost = sender.role == Wire.ROLE_HOST
+        val isShare = type in SHARE_TYPES
 
-        // Authorisation follows the *declared* role, matching the reference, while fan-out
-        // follows the host slot. They differ only in the pathological case of one socket
-        // re-joining under a different role, and the reference resolves it this way.
-        val declaredHost = sender.role == Wire.ROLE_HOST
-        val isHost = room.host?.id == sender.id
         val targets: List<Peer> = when (type) {
             // Guests only, and it goes to the host alone.
-            Wire.Type.INTENT ->
-                if (declaredHost) return else listOfNotNull(room.host)
+            Wire.Type.INTENT -> if (fromHost) return else listOfNotNull(room.host)
 
-            // Host only, to every guest.
-            Wire.Type.FILE, Wire.Type.OPEN_URL ->
-                if (!declaredHost) return else room.guests.toList()
+            // Host only, to every guest. Otherwise any guest could move everybody's playhead.
+            Wire.Type.STATE, Wire.Type.FILE, Wire.Type.OPEN_URL ->
+                if (fromHost) room.guests.toList() else return
 
-            // Unrestricted either way. `state` is deliberately not host-only: the C++
-            // applies that check to `file` and `open_url` only.
-            Wire.Type.STATE, Wire.Type.CHAT, Wire.Type.REACTION, Wire.Type.BUFFERING,
-            Wire.Type.SHARE_META, Wire.Type.SHARE_CHUNK, Wire.Type.SHARE_DONE ->
-                fanOut(room, sender, isHost)
+            Wire.Type.CHAT, Wire.Type.REACTION, Wire.Type.BUFFERING,
+            in SHARE_TYPES -> (listOfNotNull(room.host) + room.guests).filter { it !== sender }
 
             // Strictly point to point, and silently dropped with a second guest present.
             Wire.Type.RELAY_VOICE_START, Wire.Type.RELAY_VOICE_STOP, Wire.Type.RELAY_VOICE_FRAME -> {
                 if (room.guests.size > 1) return
-                if (isHost) listOfNotNull(room.guests.firstOrNull()) else listOfNotNull(room.host)
+                if (fromHost) listOfNotNull(room.guests.firstOrNull()) else listOfNotNull(room.host)
             }
 
             else -> return
         }
-
         if (targets.isEmpty()) return
+
         // The server is the authority on `code`; whatever the client put there is replaced.
-        val payload = JsonObject(
-            obj.toMutableMap().apply { put("code", JsonPrimitive(sender.code)) }
-        ).toString()
-        targets.forEach { it.socket.trySendText(payload) }
+        val bytes = JsonObject(obj + ("code" to JsonPrimitive(room.key))).toString()
+            .toByteArray(Charsets.UTF_8)
+        if (!isShare) {
+            targets.forEach { sendBytes(it, bytes) }
+            return
+        }
+        targets.forEach {
+            it.outbox.addShare(bytes)
+            it.wakeWriter.trySend(Unit)
+        }
+        // A guest on a fast link would otherwise pile its whole file up in our memory for a
+        // guest on a slow one.
+        if (!fromHost && worstShareBacklog() > SHARE_PAUSE_BYTES) setSharePaused(sender, true)
     }
 
-    /** Host to all guests; guest to the host plus every other guest, never back to itself. */
-    private fun fanOut(room: Room, sender: Peer, isHost: Boolean): List<Peer> =
-        if (isHost) room.guests.toList()
-        else listOfNotNull(room.host) + room.guests.filter { it.id != sender.id }
+    private fun worstShareBacklog(): Long = peers.maxOfOrNull { it.outbox.shareBytes } ?: 0
 
-    private suspend fun sendPeerUpdate(room: Room) {
-        val names = room.guests.map { it.name }
-        val hostName = room.host?.name ?: ""
-
-        // Two payloads: the host's copy hardcodes `host: true`, so a host can never learn
-        // from the roster that it lost the slot. Reproduced rather than corrected, because
-        // the desktop guest depends on the guest copy's meaning.
-        room.host?.let { host ->
-            host.socket.trySendText(peerUpdate(true, names, hostName))
-        }
-        if (room.guests.isNotEmpty()) {
-            val forGuests = peerUpdate(room.host != null, names, hostName)
-            room.guests.forEach { it.socket.trySendText(forGuests) }
-        }
+    private fun resumeSharesIfCaughtUp() {
+        if (worstShareBacklog() < SHARE_RESUME_BYTES) peers.toList().forEach { setSharePaused(it, false) }
     }
 
-    private fun peerUpdate(host: Boolean, names: List<String>, hostName: String): String =
-        buildJsonObject {
+    private fun setSharePaused(sender: Peer, paused: Boolean) {
+        if (sender.sharePaused == paused) return
+        sender.sharePaused = paused
+        send(
+            sender,
+            buildJsonObject {
+                put("type", Wire.Type.SHARE_FLOW)
+                put("paused", paused)
+            },
+        )
+    }
+
+    private fun sendPeerUpdate(room: Room) {
+        val update = buildJsonObject {
             put("type", Wire.Type.PEER_UPDATE)
-            put("host", host)
-            put("guests", names.size)
-            put("names", buildJsonArray { names.forEach { add(it) } })
-            put("hostName", hostName)
-        }.toString()
+            put("host", room.host != null)
+            put("guests", room.guests.size)
+            put("names", buildJsonArray { room.guests.forEach { add(it.name) } })
+            put("hostName", room.host?.name ?: "")
+        }
+        (listOfNotNull(room.host) + room.guests).forEach { send(it, update) }
+    }
+
+    private fun send(peer: Peer, message: JsonObject) =
+        sendBytes(peer, message.toString().toByteArray(Charsets.UTF_8))
+
+    private fun sendBytes(peer: Peer, bytes: ByteArray) {
+        if (peer.outbox.addControl(bytes)) {
+            peer.wakeWriter.trySend(Unit)
+        } else {
+            // Megabytes of small messages unread. Cutting the socket runs the ordinary
+            // disconnect path, which tells the others.
+            peer.socket.cancel()
+        }
+    }
 
     // ---------------------------------------------------------------------- helpers
 
@@ -304,27 +447,35 @@ class HostServer(private val scope: CoroutineScope) {
     private fun JsonObject.str(key: String): String? =
         (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
 
-    // The socket is bound to a local before launching: inside the builder `this` is the
-    // CoroutineScope, so the extension receiver would otherwise be shadowed.
-    private fun io.ktor.server.websocket.DefaultWebSocketServerSession.trySendText(text: String) {
-        val socket = this
-        // Fire-and-forget on IO: one unreachable peer must not stall the fan-out to the
-        // others, and a socket write must never run on the main thread.
-        scope.launch(Dispatchers.IO) { runCatching { socket.send(Frame.Text(text)) } }
-    }
-
-    private fun io.ktor.server.websocket.DefaultWebSocketServerSession.tryClose() {
-        val socket = this
-        scope.launch(Dispatchers.IO) {
-            runCatching { socket.close(CloseReason(CloseReason.Codes.NORMAL, "replaced")) }
-        }
-    }
+    private fun sameSecret(a: String, b: String): Boolean =
+        MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
 
     companion object {
-        const val BIND_ADDRESS = "0.0.0.0"
-        private const val MAX_FRAME_BYTES = 4L * 1024 * 1024
+        /** Tried in order when the usual port is taken, matching the desktop. */
+        val FALLBACK_PORTS = listOf(28252, 28253, 28254)
 
+        const val MAX_WRONG_CODES = 10
+        const val WRONG_CODE_WINDOW_MS = 5 * 60 * 1000L
+
+        /** Ask a sending guest to wait above the first, and to carry on below the second. */
+        const val SHARE_PAUSE_BYTES = 4L * 1024 * 1024
+        const val SHARE_RESUME_BYTES = 1L * 1024 * 1024
+
+        private const val HOST_KEY_BYTES = 16
+        private const val MAX_FRAME_BYTES = 4L * 1024 * 1024
+        private val SHARE_TYPES =
+            setOf(Wire.Type.SHARE_META, Wire.Type.SHARE_CHUNK, Wire.Type.SHARE_DONE)
+
+        private val secureRandom = SecureRandom()
         private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+        /**
+         * 256 MB, as on the desktop, but never more than a quarter of the heap: many phones
+         * give an app 256 MB in total, and running out would end the session for everyone.
+         * Only senders that ignore `share_flow` ever get this far.
+         */
+        private fun defaultShareBacklog(): Long =
+            minOf(256L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 4)
 
         /**
          * The LAN address to advertise.

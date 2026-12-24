@@ -52,6 +52,23 @@ Four actors touch video state:
 
 All networking + sync + UI logic is otherwise **single-threaded** on the main loop.
 
+
+### Keeping the frame loop non-blocking
+
+The render loop must never do filesystem or network I/O. Two rules earned the hard way:
+
+- **The "Continue watching" scan runs on a worker thread.** It calls
+  `std::filesystem::exists()` per entry; a stale path on an unreachable network share
+  takes ~400 ms to time out, and doing that on the frame loop every 2 s froze the UI
+  periodically *even with no video playing*. A detached thread takes a snapshot of the
+  recent list, does the checks, and publishes finished cards under a short lock
+  (`IdleScanState`); the loop only ever reads the published copy.
+- **The window is shown only after the first `Present`.** Creating it visible and then
+  doing slow startup work (D3D, mpv, fonts, shell registration) makes Windows classify
+  the app as unresponsive and paint a white ghost window for as long as init takes.
+  `SW_SHOWDEFAULT` is deferred until a real frame is in the swap chain, and
+  `SHChangeNotify` moved to a background thread.
+
 ## Double-buffering (`SwRenderState`)
 
 Defined in `render/render_sw.h`. Shared blackboard between mpv, the render thread,
@@ -107,6 +124,37 @@ URLs (YouTube, Vimeo, Twitch, …) are resolved by **yt-dlp** through mpv's ytdl
   expire and are usually IP-bound, so each peer must resolve its own.
 - Page URLs have no readable filename, so mpv's `media-title` is stored with the recent
   entry for display.
+
+## Stream self-recovery
+
+A network source can die in three ways, each handled differently. Without this a dropped
+stream froze playback outright, with play/pause unresponsive until the app was restarted.
+
+- **Transient drops** are ffmpeg's job: `network-timeout=30` stops a read blocking
+  forever, and `stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=15`
+  re-issues a ranged GET transparently.
+- **Hard errors / premature EOF** (`MPV_EVENT_END_FILE`) reload the URL at the last
+  healthy position. An EOF well before the known duration means *cut off*, not
+  *finished*. Properties are often already cleared when the event arrives, so the
+  position/duration fall back to values tracked during playback.
+- **Silent stalls** — the connection goes quiet with no error at all — are caught by a
+  watchdog: if the position stops advancing for 25 s while we believe we are playing,
+  reload at the last good spot.
+
+Reloads back off (`min(10, 2^(n-1))` seconds, 5 attempts) and then give up with
+*"Stream lost — press play to retry"*; pressing play re-arms the budget, and any healthy
+playback refills it. `loadStreamUrl()` is shared by the user-facing open and the automatic
+reload, so recovery never re-broadcasts the URL to session guests (that would re-prompt
+them).
+
+**Live streams** (playing but never reporting a duration) are detected and treated
+differently: any EOF is a drop rather than a normal finish, reconnects rejoin at the
+**live edge**, and stored resume positions are never applied — seeking back would leave
+the live edge for a stale buffer.
+
+While a *host's* stream is reloading, state broadcasts are suppressed
+(see [04-sync-algorithm.md](04-sync-algorithm.md)) — a reloading player reports position
+0, which would hard-seek every guest to the start.
 
 ## The playback adapter
 

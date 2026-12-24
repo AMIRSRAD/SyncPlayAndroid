@@ -33,8 +33,12 @@ sealed interface Incoming {
         val sourceUrl: String? get() = if (isUrlSource) hash.removePrefix(Wire.URL_HASH_PREFIX) else null
     }
 
-    /** Host is sharing a stream URL; the guest prompts for consent. Wire type `open_url`. */
-    data class OpenUrl(val url: String) : Incoming
+    /**
+     * Host is sharing a stream URL; the guest prompts for consent. Wire type `open_url`.
+     *
+     * [repeat] marks a copy sent to everyone because somebody joined, not a new choice.
+     */
+    data class OpenUrl(val url: String, val repeat: Boolean = false) : Incoming
 
     /**
      * Chat message. Wire type `chat`.
@@ -55,11 +59,14 @@ sealed interface Incoming {
     /** A peer's cache ran dry or recovered. Wire type `buffering`. */
     data class Buffering(val sender: String, val active: Boolean) : Incoming
 
-    /** RTT probe echo. Wire type `pong`. */
     /** A guest asking the host to change playback. Wire type `intent`. */
     data class Intent(val action: String, val value: Double) : Incoming
 
+    /** RTT probe echo. Wire type `pong`. */
     data class Pong(val t: Double) : Incoming
+
+    /** The server refused our join. Wire type `join_error`. */
+    data class JoinError(val reason: String) : Incoming
 
     /**
      * Presence. Wire type `peer_update`.

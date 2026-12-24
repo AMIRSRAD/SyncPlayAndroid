@@ -65,9 +65,9 @@ syncplay://join?code=<CODE>&url=<WS_URL>
 Both values are percent-encoded with the RFC 3986 unreserved set and uppercase hex. The
 host must be exactly `join`, matched case-sensitively.
 
-`url` is **optional**: the desktop only includes it when the copying machine is itself
-hosting, so a link from a guest carries the code alone. Android accepts that and fills in
-the code, leaving the address to be supplied.
+`url` is **optional**. Without it Android fills in the code and leaves the address to be
+supplied. The `url` carries the port, which is not always 49152: if that is taken, hosting
+moves to 28252–28254 or any free one.
 
 Three ways to use one:
 
@@ -101,6 +101,13 @@ When hosting, Android connects to its **own** relay as an ordinary WebSocket cli
 `role: host`, exactly as the desktop does. The relay stays a dumb message router with no
 knowledge of playback, and there is one transport path whichever side is in charge.
 
+Only the phone's own client can be host: the relay gives it a random key that is never shown,
+logged or put in a link. Everybody else needs the session code, and after 10 wrong codes an
+address is refused for 5 minutes.
+
+If joining fails, the app says why and stops. Once you have been in a session, a dropped
+connection is retried instead.
+
 Outside a session, controls act on the local player directly.
 
 Everyone must be on the same network — the advertised address is a private LAN one.
@@ -128,8 +135,12 @@ sdk.dir=C\:\\Users\\<you>\\AppData\\Local\\Android\\Sdk
 Run the unit tests:
 
 ```bash
-gradlew :core:test
+gradlew :core:test :app:testDebugUnitTest
 ```
+
+`:app` runs the relay over real loopback sockets, and ExoPlayer under Robolectric. Robolectric
+downloads two Android runtime jars (about 350 MB) from Maven Central on first use. To supply
+them yourself, pass `-Probolectric.deps=<folder>`.
 
 Build the APK:
 
@@ -180,7 +191,9 @@ The wire format is fixed by the Windows build and must not be changed unilateral
 
 - Plain `ws://`, JSON text frames, default port **49152**.
 - Session codes are 6 characters from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` (no `0`, `1`,
-  `O` or `I`). The relay itself accepts any non-empty code, so aliases work too.
+  `O` or `I`). A Windows host can also have a password that works as a code. Servers ignore
+  letter case from 1.3.1 on; older ones do not, so codes are sent exactly as typed.
+- Unknown message types and fields are ignored, so old and new versions work together.
 - File identity is size + **SHA-1 of the first 2 MB** (lowercase hex) + duration within
   0.5 s. A shared stream URL instead reports size `1` and hash `url:<link>`.
 - Numbers and booleans must be encoded as real JSON numbers and booleans — the C++ peer
@@ -201,8 +214,8 @@ Issues found in the desktop build while writing this port are collected in
 - **No voice chat.** The desktop protocol carries uncompressed PCM over base64, roughly
   1 Mbit/s — unreasonable on mobile data. Doing it properly needs Opus, a protocol change
   on both sides.
-- **No file sharing.** The desktop can send a file to peers over the relay; Android does
-  not implement it in either direction.
+- **No file sharing.** The desktop can send a file to peers over the relay. Android cannot
+  send or receive one, but when hosting it passes files between desktop guests.
 - **Codec coverage is the device's.** ExoPlayer bundles no software decoders, so DTS,
   TrueHD and some E-AC3 tracks fail where mpv or VLC would play them.
 - **Subtitle styling is ExoPlayer-grade.** ASS/SSA effects render more plainly than mpv.
@@ -216,8 +229,8 @@ Issues found in the desktop build while writing this port are collected in
 
 ## Security
 
-Same model as the desktop app: **trusted LAN only.** There is no TLS and no authentication
-beyond knowing the session code; chat and playback state travel in clear text. Android
+Same model as the desktop app: **trusted LAN only.** There is no TLS, and the session code is
+all a guest needs; chat and playback state travel in clear text. Android
 blocks cleartext from API 28, so the app ships a network security config that re-enables
 it — see [network_security_config.xml](app/src/main/res/xml/network_security_config.xml).
 

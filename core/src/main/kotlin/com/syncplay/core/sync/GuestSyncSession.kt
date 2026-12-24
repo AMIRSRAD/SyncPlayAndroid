@@ -43,6 +43,7 @@ class GuestSyncSession(
 
     private var localBuffering: Boolean = false
     private var allowImmediateSeekUntilMillis: Long = 0L
+    private var hostOnline: Boolean = false
 
     var sessionActive: Boolean = false
     var transportConnected: Boolean = false
@@ -70,6 +71,8 @@ class GuestSyncSession(
         // Ordering and de-duplication. There is deliberately no gap detection: a missed
         // frame is corrected by the next one, and the host resends on every local action.
         if (seq <= lastRemoteSeq) return
+        // Not numbers a player can be given.
+        if (!time.isFinite() || !speed.isFinite() || !hostLatency.isFinite()) return
 
         var target = time
 
@@ -104,6 +107,18 @@ class GuestSyncSession(
 
         // The snap window is one-shot: consume it so a later frame does not hard-seek.
         if (allowImmediate) allowImmediateSeekUntilMillis = 0L
+    }
+
+    /**
+     * Note from `peer_update` whether a host is present.
+     *
+     * A host that (re)appears may be a fresh run counting `seq` from 1 again, while our own
+     * connection never dropped. Keeping the old high-water mark would silently ignore
+     * everything it sends.
+     */
+    fun onHostPresence(online: Boolean) {
+        if (online && !hostOnline) lastRemoteSeq = 0L
+        hostOnline = online
     }
 
     /**
@@ -209,6 +224,7 @@ class GuestSyncSession(
         remoteSpeedKnown = false
         allowImmediateSeekUntilMillis = 0L
         localBuffering = false
+        hostOnline = false
         engine.reset()
     }
 

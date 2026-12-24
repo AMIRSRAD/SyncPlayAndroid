@@ -51,6 +51,36 @@ class GuestSyncSessionTest {
         assertTrue(player.seeks.isEmpty())
     }
 
+    @Test
+    fun `a restarted host is followed even though our connection never dropped`() {
+        setup(localTime = 0.0)
+        session.onHostPresence(true)
+        session.onRelayState(300.0, true, 1.0, seq = 200, hostLatency = 0.0)
+
+        session.onHostPresence(false)
+        session.onHostPresence(true)
+        session.onRelayState(3_000.0, true, 1.0, seq = 1, hostLatency = 0.0)
+        assertEquals(3_000.0, player.lastSeek)
+    }
+
+    @Test
+    fun `roster changes with the host still there do not reset ordering`() {
+        setup(localTime = 0.0)
+        session.onHostPresence(true)
+        session.onRelayState(300.0, true, 1.0, seq = 200, hostLatency = 0.0)
+        session.onHostPresence(true)
+        session.onRelayState(10.0, true, 1.0, seq = 3, hostLatency = 0.0)
+        assertEquals(300.0, player.lastSeek)
+    }
+
+    @Test
+    fun `state that is not a number is ignored`() {
+        setup(localTime = 5.0)
+        session.onRelayState(Double.NaN, true, 1.0, seq = 1, hostLatency = 0.0)
+        session.onRelayState(10.0, true, Double.POSITIVE_INFINITY, seq = 2, hostLatency = 0.0)
+        assertTrue(player.seeks.isEmpty())
+    }
+
     // ----------------------------------------------------------- stall recovery
     //
     // Recovery catches up unconditionally, matching SyncSession::setLocalBuffering in the

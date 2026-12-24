@@ -49,6 +49,8 @@ mpv locally (+ `notifyLocalAction`) or sends a guest **intent**.
 | `crash_dump.{h,cpp}` | `InstallCrashHandler` — `SetUnhandledExceptionFilter` + `MiniDumpWriteDump` → `%APPDATA%/SyncPlay/crash-*.dmp` (static buffers only, no CRT/alloc in the handler). |
 | `update_check.{h,cpp}` | Background WinHTTP call to the GitHub Releases API at startup; parses `tag_name`, compares to `SYNCPLAY_VERSION`, exposes the newer version to the UI (toast + About). Silent on any failure. Honours the app proxy. |
 | `net_proxy.{h,cpp}` | `DetectSystemProxy` (reads the Windows/IE proxy via `WinHttpGetIEProxyConfigForCurrentUser`, picks the https/http entry) + `Set/GetAppProxy` (the proxy the app should use; "" = direct). The WinHTTP helpers read it per request. |
+| `public_ip.{h,cpp}` | `StartPublicIpLookup` / `PublicIpAddress` — on-demand WAN address discovery for internet invite links, on a worker thread via WinHTTP (IPv4 echo service first, two fallbacks, result validated as a bare IP literal). Never runs at startup: it discloses the user's IP to a third party, so only an explicit user action triggers it. Honours the app proxy. |
+| `port_mapping.{h,cpp}` | `RequestPortMapping` / `ReleasePortMapping` / `GetPortMappingStatus` — opens the hosting port on the router over UPnP (miniupnpc) from a worker thread, for internet links only. Tries each local adapter, since the router is often not on Windows' default multicast one. Leased for an hour, renewed every 20 min, removed when hosting stops. |
 
 ## `media/` + `render/`
 
@@ -88,7 +90,8 @@ mpv locally (+ `notifyLocalAction`) or sends a guest **intent**.
     targets always connect directly so self-hosting still works.
 - **`relay_voice.{h,cpp}`** (~320 lines) — `RelayVoice` duplex audio over miniaudio
   (`MINIAUDIO_IMPLEMENTATION` defined here; s16/48kHz/mono). A realtime
-  `audioCallback` enqueues captured PCM (cap 64 frames) and drains incoming frames
+  `audioCallback` enqueues captured PCM (cap 64 frames) and drains a `VoiceQueue`
+  (`voice_queue.h`, skips old audio when more than 250 ms waits) of incoming frames
   to the output with gain; `tick()` (10 ms cadence) hands captured frames to the
   frame callback (→ `sendRelayVoiceFrame`); `pushIncomingFrame` enqueues received
   PCM. Mic is **muted by default**. `captureDevices()` enumerates inputs.
@@ -140,8 +143,12 @@ The heart of the app — see [04-sync-algorithm.md](04-sync-algorithm.md).
   (JSON at `%APPDATA%/SyncPlay/config.json`), `computePartialHashHexUtf8` (SHA-1 of
   first 2 MB), and `format_time`.
   - `ChatLine` carries who/text/time/kind/status/file fields + runtime-only
-    `appearAt` (entrance animation).
-  - `EventToast { text, ttl, addedAt }`; `RecentMedia { path, position, duration, lastWatched }`.
+    `appearAt` (entrance animation), `epochSec` (date dividers) and lazily-scanned
+    `inlineLinks` / `inlineStamps` (link and video-timestamp chips), plus `msgId`
+    from the structured chat protocol.
+  - `EventToast { text, ttl, addedAt }`; `RecentMedia { path, position, duration,
+    lastWatched, title }` (`title` holds mpv's `media-title` for page URLs, which have
+    no readable filename).
 - **`panels.{h,cpp}`** — the right-side panels (Settings / Session / Call / Chat+Files
   / Subs) extracted out of `main.cpp` into standalone `Draw*Panel(PanelContext&)`
   functions. `PanelContext` is a per-frame bundle of references + callbacks the main

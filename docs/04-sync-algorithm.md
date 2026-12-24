@@ -36,6 +36,12 @@ The host **also** sends immediately on any local control action
 (`notifyLocalAction` → `sendStateNow`) and right after a guest joins, so changes
 propagate without waiting for the 1500 ms timer.
 
+**Seeks are sent when they land, not when they are requested.** mpv keeps returning the old
+`time-pos` until then, so an immediate broadcast carried the wrong position, and a paused
+host never sent a correction. The app calls `notifyLocalAction` on
+`MPV_EVENT_PLAYBACK_RESTART`. A port whose player reports the target at once can send
+immediately.
+
 > ⚠️ The host only broadcasts **while playing**. A pause is propagated by the single
 > immediate send at the moment of pausing — there is no pause heartbeat/re-send, so a
 > dropped pause packet can leave a guest still playing.
@@ -47,8 +53,10 @@ propagate without waiting for the 1500 ms timer.
 2. **Latency compensation (while playing):** the host captured `time` before the
    packet crossed host → server → us, so its playhead has already advanced. Add the
    estimated transit — `hostLatency` (the host's one-way `lat`) plus the guest's own
-   half-RTT — to `time`, scaled by `speed`. Clamped to ≤ 1 s so a bad estimate can
-   never inject a large artificial seek.
+   half-RTT. The transit estimate is clamped to ≤ 1 s **first**, and that clamped
+   value is *then* multiplied by `speed` before being added to `time` — so the most
+   that can be added is `1 s × speed`, not 1 s. A non-positive `speed` on the wire
+   falls back to 1.0. The clamp stops a bad estimate injecting a large artificial seek.
 3. Record `m_lastRemoteTime` and `m_lastRemoteAt = steady_clock::now()`.
 4. Update remote playing/speed bookkeeping (fires Play/Pause/Speed UI actions on change).
 5. Decide `allowImmediate` (true only within the 1500 ms post-seek window).

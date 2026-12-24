@@ -1,14 +1,41 @@
-# Issues found in SyncPlay for Windows (1.3.0)
+# Issues found in SyncPlay for Windows
+
+## Status against 1.3.1
+
+| # | Issue | Status |
+|---|---|---|
+| 1 | Invite links joined without asking | **Fixed in 1.3.0** |
+| 2 | A lost pause leaves guests playing | **Open** |
+| 3 | `04` described the latency clamp wrongly | **Fixed** |
+| 4 | "Copy Session Link" from a guest has no address | **Retracted, it was never true** |
+| 5 | Reference docs that disagree with the 1.3.1 code | **Open**, below |
+
+## 5. Reference docs that disagree with the code (1.3.1)
+
+Android follows the code in each case.
+
+- **`05`, Transport:** says every message has a `code` field. `peer_update`, `join_error`,
+  `share_flow`, `ping` and `pong` do not.
+- **`05`, Roles & sessions:** says codes come from a `thread_local mt19937`. `generateCode()`
+  now uses `std::random_device`, on purpose, so that codes cannot be predicted.
+- **`04`, Reconnect resync:** says a reconnecting host re-pushes "any active shared URL".
+  `onConnectionStateChanged` sends only the file info and state.
+- **`04`, Guest control intents:** says every intent ends in `sendStateNow()`. `seek` and
+  `seek_delta` return first and are broadcast when the seek lands, as the same document says
+  further up. The limits (speed 0.25–4, seek at least 0) are not mentioned.
+- **`04`, Tuning constants, and `01`:** give the share chunk size as 128 KB. It is 32 KB, as
+  `05` says. `m_shareSendInterval` no longer exists.
+- **`04`, Dead code:** describes `SyncManager::update()`, which `06` records as removed.
+
+---
+
+# Original report (1.3.0)
 
 Found while porting the guest sync path to Android. Every item below was confirmed by
 reading the C++ source at `D:\Projects\SyncPlay` — line numbers are from that tree.
 
 Items already covered by `docs/06-findings-and-issues.md` are not repeated here, except
 #2, which that doc lists as open and which the port made concrete.
-
-Items #1 and #4 both concern `syncplay://` invite links and are worth reading together:
-one is a security hole in how links are *consumed*, the other a correctness bug in how
-they are *produced*.
 
 ---
 
@@ -118,79 +145,12 @@ to get it right.
 
 ---
 
-## 4. "Copy Session Link" produces an unusable link unless you are the host
+## 4. "Copy Session Link" from a guest — retracted
 
-**Severity: medium — the button silently yields something the recipient cannot act on.**
-
-Found while implementing invite links on Android. This one is a real interop break, not a
-cosmetic issue: a link copied from a guest machine cannot be used by anyone.
-
-`buildInviteLink` (`src/main.cpp:2032-2040`) and the identical inline copy behind the
-menu item (`src/main.cpp:4790-4800`) both build the URL half from `session.serverUrl()`:
-
-```cpp
-std::string link = "syncplay://join?code=" + UrlEncodeComponent(code);
-const std::string url = session.serverUrl();
-if (!url.empty())
-    link += "&url=" + UrlEncodeComponent(url);
-```
-
-But `SignalingServer::serverUrl()` returns an empty string unless *this machine's own
-relay is running* (`network/signaling_server.cpp` — `if (!isRunning()) return
-std::string();`). It is the address of the local server, not of the session.
-
-So when the machine is a **guest**, the copied link is:
-
-```
-syncplay://join?code=ZRM792
-```
-
-No host address. The OSD still says "Session link copied", so nothing indicates the link
-is incomplete. A recipient who has never joined this session has no way to use it — the
-code alone does not say which machine to connect to.
-
-**What makes this clearly a defect:** the app already knows the right answer, and already
-applies it in the opposite direction. When *receiving* a code-only link it falls back to
-`app.serverUrl` — the address it joined through — at `src/main.cpp:2379` and `:2482`:
-
-```cpp
-const std::string joinUrl = linkUrl.empty() ? std::string(app.serverUrl) : linkUrl;
-```
-
-A guest therefore holds the host's address in `app.serverUrl` the entire time. It is
-simply not consulted when building the link. The same fallback on the producing side
-makes every copied link complete.
-
-**Suggested fix.** In both places, fall back to the address this client joined through:
-
-```cpp
-std::string url = session.serverUrl();       // set only while hosting
-if (url.empty())
-    url = Trim(std::string(app.serverUrl));  // otherwise, the host we are connected to
-if (!url.empty())
-    link += "&url=" + UrlEncodeComponent(url);
-```
-
-Both sites are lambdas capturing by reference, so `app` is already in scope. Worth
-extracting the shared body while touching it — the two copies have already diverged once.
-
-If a code-only link is still possible (no session, nothing in `app.serverUrl`), say so
-rather than reporting success: "Session link copied — without a host address" or similar,
-so the sender knows to send the address separately.
-
-**For reference, the format Android implements** (`core/.../protocol/Invites.kt`, 17 tests):
-
-```
-syncplay://join?code=<urlencoded>&url=<urlencoded>
-```
-
-- `code` — required, non-empty. Percent-encoded, `+` decodes to space, matching
-  `UrlEncodeComponent` / `UrlDecodeComponent`.
-- `url` — **optional**, and Android now accepts a link without it, falling back to the
-  address already entered exactly as the desktop does. When present it must carry a
-  `ws` / `wss` / `http` / `https` scheme; a bare `host:port` is rejected, since the client
-  would otherwise coerce it to `http://` and dial an arbitrary host.
-- Parameter order is not significant; a trailing `/` is tolerated.
+This claimed that a guest's copied link had no host address. That was a misreading: the
+button calls `SyncSession::serverUrl()`, which returns the address the session was joined
+through, not `SignalingServer::serverUrl()`, which is empty unless hosting. Checked in every
+version back to before 1.3.0. No change is needed.
 
 ## Checked and found *not* to be problems
 
