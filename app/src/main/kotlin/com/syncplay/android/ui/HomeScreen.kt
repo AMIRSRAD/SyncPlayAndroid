@@ -473,7 +473,7 @@ private fun SetupContent(
             label = "Session code",
             placeholder = "ABC234",
             supporting = if (!looksStandard) {
-                "Generated codes are 6 characters without 0, 1, O or I — you can still try this one"
+                "Generated codes are 6 or 8 characters without 0, 1, O or I — you can still try this one"
             } else null,
             capitalization = KeyboardCapitalization.Characters,
             imeAction = ImeAction.Done,

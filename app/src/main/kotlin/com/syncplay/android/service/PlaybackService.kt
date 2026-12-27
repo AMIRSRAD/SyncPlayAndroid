@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -25,6 +26,12 @@ class PlaybackService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
 
+    /**
+     * Keeps Wi-Fi out of power saving with the screen off, where messages from others can
+     * arrive late and in bursts. Matters most when hosting: every guest goes through us.
+     */
+    private var wifiLock: WifiManager.WifiLock? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -34,6 +41,7 @@ class PlaybackService : Service() {
         }
         startForeground(NOTIFICATION_ID, buildNotification())
         acquireWakeLock()
+        acquireWifiLock()
         // Deliberately not START_STICKY: a restart with a null intent would resurrect a
         // service with no session behind it.
         return START_NOT_STICKY
@@ -41,6 +49,8 @@ class PlaybackService : Service() {
 
     override fun onDestroy() {
         releaseWakeLock()
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+        wifiLock = null
         super.onDestroy()
     }
 
@@ -50,6 +60,22 @@ class PlaybackService : Service() {
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
             setReferenceCounted(false)
             acquire(WAKE_LOCK_TIMEOUT_MS)
+        }
+    }
+
+    private fun acquireWifiLock() {
+        if (wifiLock?.isHeld == true) return
+        // Deprecated because Android 14 and later treat it as the low-latency mode, which only
+        // works with the screen on. There is no replacement for the screen-off case.
+        @Suppress("DEPRECATION")
+        val mode = WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        // Only an improvement: a phone that refuses it must still get its session.
+        runCatching {
+            val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            wifiLock = wifi.createWifiLock(mode, WAKE_LOCK_TAG).apply {
+                setReferenceCounted(false)
+                acquire()
+            }
         }
     }
 

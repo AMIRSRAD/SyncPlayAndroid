@@ -10,9 +10,14 @@ object JoinRefusal {
      */
     fun message(reason: String, wasIn: Boolean): String = when (reason) {
         Wire.JoinError.UNKNOWN_CODE ->
-            if (wasIn) "The host started a new session. Ask for the new code or link."
+            // The host may have opened another session, or only changed the code of this one.
+            if (wasIn) "This code no longer works. Ask the host for the new code or link."
             else "No session with that code. Check the code with the host."
         Wire.JoinError.TOO_MANY_ATTEMPTS -> "Too many wrong codes. Try again in 5 minutes."
+        Wire.JoinError.REMOVED -> "The host removed you from the session."
+        Wire.JoinError.CLOSED -> "The host closed the session."
+        Wire.JoinError.DECLINED -> "The host did not let you in."
+        Wire.JoinError.ROOM_FULL -> "This session is full."
         else -> "The host refused the connection."
     }
 }

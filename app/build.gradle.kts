@@ -17,8 +17,8 @@ android {
         applicationId = "com.syncplay.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "2.1.1"
+        versionCode = 5
+        versionName = "2.1.2"
 
         // Required for the instrumented tests in src/androidTest to be runnable at all.
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

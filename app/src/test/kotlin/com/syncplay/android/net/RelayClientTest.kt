@@ -21,6 +21,7 @@ import java.net.ServerSocket
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /** The client against the real relay, on one thread as in the app. */
 class RelayClientTest {
@@ -28,11 +29,12 @@ class RelayClientTest {
     @get:Rule
     val timeout: Timeout = Timeout.seconds(40)
 
+    private val now = AtomicLong(1_000_000)
     private val executor = Executors.newSingleThreadExecutor()
     private val main = executor.asCoroutineDispatcher()
     private val scope = CoroutineScope(SupervisorJob() + main)
-    private val server = HostServer(scope, bindAddress = "127.0.0.1")
-    private val client = RelayClient(scope, joinTimeoutMs = 1_500)
+    private val server = HostServer(scope, { now.get() }, bindAddress = "127.0.0.1")
+    private val client = RelayClient(scope, joinTimeoutMs = 1_500, blockedRetryMs = 300)
     private val events = LinkedBlockingQueue<RelayEvent>()
 
     private fun <T> onMain(block: () -> T): T = runBlocking { withContext(main) { block() } }
@@ -121,9 +123,34 @@ class RelayClientTest {
 
         startServer(port) // a new session, so a new code
         assertEquals(
-            "The host started a new session. Ask for the new code or link.",
+            "This code no longer works. Ask the host for the new code or link.",
             expect<RelayEvent.Ended>(15_000).message,
         )
+    }
+
+    @Test
+    fun `somebody who was inside waits out a block caused by others`() {
+        FakeRelay().use { relay ->
+            relay.replies += listOf(FakeRelay.WELCOME, FakeRelay.BLOCKED, FakeRelay.BLOCKED, FakeRelay.WELCOME)
+            connect("ABC234", relay.port)
+            expect<RelayEvent.Connected>()
+            relay.dropAll()
+            repeat(3) { assertEquals(RelayEvent.Disconnected(willRetry = true), expect<RelayEvent.Disconnected>()) }
+            expect<RelayEvent.Connected>()
+        }
+    }
+
+    @Test
+    fun `a host that closes the session ends it at once`() {
+        FakeRelay().use { relay ->
+            relay.replies += FakeRelay.WELCOME
+            connect("ABC234", relay.port)
+            expect<RelayEvent.Connected>()
+            relay.sayAndClose("""{"type":"join_error","reason":"closed"}""")
+            assertEquals(RelayEvent.Received::class, next()!!::class) // the roster
+            assertEquals(RelayEvent.Ended("The host closed the session."), next())
+            assertNull("nothing may be retried", next(1_500))
+        }
     }
 
     @Test

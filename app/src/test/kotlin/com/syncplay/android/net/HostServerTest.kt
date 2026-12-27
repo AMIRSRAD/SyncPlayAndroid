@@ -20,6 +20,7 @@ import java.io.InputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 
 /** The relay over real sockets on this machine. */
@@ -84,6 +85,24 @@ class HostServerTest {
         val guest = guest()
         host.send("type" to "chat", "text" to "hi")
         assertFalse((host.drain() + guest.drain()).toString().contains(room.hostKey))
+    }
+
+    @Test
+    fun `a desktop 2 guest says hello and pings before joining`() {
+        start()
+        host()
+        val guest = peer()
+        guest.send("type" to "hello", "v" to 2, "sid" to "AAAAAAAAAAAAAAAAAAAAAA==", "pub" to "AAAA")
+        guest.send("type" to "ping", "t" to 1234.5)
+        val first = guest.received.poll(5, TimeUnit.SECONDS)!!
+        assertEquals("pong", first.type)
+        assertEquals("1234.5", first.text("t"))
+        guest.send(
+            "type" to "join", "code" to room.code, "role" to "guest", "name" to "Two",
+            "pid" to "0123456789abcdef", "caps" to "v2",
+        )
+        assertEquals("1", guest.expect("peer_update").text("guests"))
+        assertEquals(1L, guest.closed.count)
     }
 
     @Test
@@ -236,7 +255,21 @@ class HostServerTest {
     // ------------------------------------------------------------------------ ports
 
     @Test
-    fun `a busy port falls back, and the port in use is reported`() = runBlocking {
+    fun `a busy port falls back without an uncaught error`() = runBlocking {
+        // On a phone, one of these on any thread ends the app.
+        val uncaught = ConcurrentLinkedQueue<Throwable>()
+        val before = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, e -> uncaught += e }
+        try {
+            fallsBackFromBusyPort()
+            Thread.sleep(300)
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(before)
+        }
+        assertEquals(emptyList<Throwable>(), uncaught.toList())
+    }
+
+    private suspend fun fallsBackFromBusyPort() {
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { taken ->
             assertTrue(server.start(preferredPort = taken.localPort))
             assertNotEquals(taken.localPort, server.boundPort)

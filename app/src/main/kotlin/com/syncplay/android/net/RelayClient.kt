@@ -50,6 +50,7 @@ class RelayClient(
     private val scope: CoroutineScope,
     private val clock: Clock = Clock.SYSTEM,
     private val joinTimeoutMs: Long = JOIN_TIMEOUT_MS,
+    private val blockedRetryMs: Long = BLOCKED_RETRY_MS,
 ) {
 
     private val http = OkHttpClient.Builder()
@@ -72,6 +73,7 @@ class RelayClient(
     private var reconnectJob: Job? = null
     private var backoffMs = INITIAL_BACKOFF_MS
     private var reconnectAttempts = 0
+    private var blockedAttempts = 0
 
     private var url: String = ""
     private var code: String = ""
@@ -109,6 +111,7 @@ class RelayClient(
         autoReconnect = true
         backoffMs = INITIAL_BACKOFF_MS
         reconnectAttempts = 0
+        blockedAttempts = 0
         openSocket()
     }
 
@@ -195,6 +198,12 @@ class RelayClient(
                 return
             }
             is Incoming.JoinError -> {
+                if (message.reason == Wire.JoinError.TOO_MANY_ATTEMPTS && everJoined &&
+                    blockedAttempts < MAX_BLOCKED_ATTEMPTS
+                ) {
+                    waitOutBlock()
+                    return
+                }
                 end(JoinRefusal.message(message.reason, wasIn = everJoined))
                 return
             }
@@ -212,6 +221,7 @@ class RelayClient(
         // the retries.
         backoffMs = INITIAL_BACKOFF_MS
         reconnectAttempts = 0
+        blockedAttempts = 0
         while (pending.isNotEmpty()) socket?.send(pending.removeFirst())
         listener?.invoke(RelayEvent.Connected)
     }
@@ -258,16 +268,32 @@ class RelayClient(
         }
     }
 
+    /**
+     * Our code was good enough to get in before, so somebody else behind the same address has
+     * been guessing. That passes; asking while it lasts does not prolong it.
+     */
+    private fun waitOutBlock() {
+        socket?.cancel()
+        abandonSocket()
+        blockedAttempts++
+        listener?.invoke(RelayEvent.Disconnected(willRetry = true))
+        scheduleReconnect(blockedRetryMs)
+    }
+
     private fun end(message: String) {
         disconnect(notify = false)
         listener?.invoke(RelayEvent.Ended(message))
     }
 
     private fun scheduleReconnect() {
-        reconnectJob?.cancel()
         reconnectAttempts++
         val wait = backoffMs
         backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
+        scheduleReconnect(wait)
+    }
+
+    private fun scheduleReconnect(wait: Long) {
+        reconnectJob?.cancel()
         reconnectJob = scope.launch {
             delay(wait)
             if (autoReconnect) openSocket()
@@ -311,6 +337,13 @@ class RelayClient(
          */
         const val MAX_RECONNECT_ATTEMPTS = 15
         const val PING_INTERVAL_MS = 2_000L
+
+        /**
+         * A block for wrong codes lasts five minutes. Checking every 45 s for up to nine
+         * leaves room for the guesser to have carried on for a while.
+         */
+        const val BLOCKED_RETRY_MS = 45_000L
+        const val MAX_BLOCKED_ATTEMPTS = 12
 
         /** How long one attempt may take to get into the session. */
         const val JOIN_TIMEOUT_MS = 12_000L

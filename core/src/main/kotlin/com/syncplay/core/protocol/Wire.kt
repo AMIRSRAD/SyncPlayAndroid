@@ -12,6 +12,9 @@ object Wire {
     const val CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     const val CODE_LENGTH = 6
 
+    /** Desktop 2.x codes. Shown as `K7M2-QX4P`. */
+    const val CODE_LENGTH_V2 = 8
+
     const val MAX_EMOJI_BYTES = 16
     const val MAX_URL_LENGTH = 2048
 
@@ -46,6 +49,12 @@ object Wire {
         const val UNKNOWN_CODE = "unknown_code"
         const val NOT_HOST = "not_host"
         const val TOO_MANY_ATTEMPTS = "too_many_attempts"
+
+        // From desktop 2.x hosts.
+        const val REMOVED = "removed"
+        const val CLOSED = "closed"
+        const val DECLINED = "declined"
+        const val ROOM_FULL = "room_full"
     }
 
     object Intent {
@@ -67,16 +76,24 @@ object Wire {
 
     /** True for a code the generator could have produced. Advisory only — see [normalizeCode]. */
     fun isValidCode(code: String): Boolean =
-        code.length == CODE_LENGTH && code.all { it in CODE_ALPHABET }
+        (code.length == CODE_LENGTH || code.length == CODE_LENGTH_V2) && code.all { it in CODE_ALPHABET }
+
+    /** Exactly how desktop 2.x displays its codes. */
+    private val GROUPED_CODE = Regex("([$CODE_ALPHABET]{4})-([$CODE_ALPHABET]{4})")
 
     /**
-     * The code as a *client* sends it: trimmed, and otherwise exactly as typed.
+     * The code as a *client* sends it: trimmed, and otherwise exactly as typed, except that
+     * the dash in a desktop 2.x code (`K7M2-QX4P`) goes. Any other dash may be part of a
+     * password.
      *
      * Servers from 1.3.1 on ignore letter case, but older Windows hosts compare exactly,
      * and a session password can be lower-case. Changing the case here would lock users
      * out of those.
      */
-    fun normalizeCode(raw: String): String = raw.trim()
+    fun normalizeCode(raw: String): String {
+        val code = raw.trim()
+        return GROUPED_CODE.matchEntire(code)?.let { it.groupValues[1] + it.groupValues[2] } ?: code
+    }
 
     /** The code as a *server* looks it up: trimmed and case-insensitive. */
     fun codeKey(raw: String): String = raw.trim().lowercase()

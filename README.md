@@ -106,7 +106,8 @@ logged or put in a link. Everybody else needs the session code, and after 10 wro
 address is refused for 5 minutes.
 
 If joining fails, the app says why and stops. Once you have been in a session, a dropped
-connection is retried instead.
+connection is retried instead, also while the host blocks your address because somebody else
+there guessed codes.
 
 Outside a session, controls act on the local player directly.
 
@@ -190,7 +191,7 @@ shipped and crashed the app.
 The wire format is fixed by the Windows build and must not be changed unilaterally:
 
 - Plain `ws://`, JSON text frames, default port **49152**.
-- Session codes are 6 characters from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` (no `0`, `1`,
+- Session codes are 6 characters (8 from desktop 2.x, shown as `K7M2-QX4P`) from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` (no `0`, `1`,
   `O` or `I`). A Windows host can also have a password that works as a code. Servers ignore
   letter case from 1.3.1 on; older ones do not, so codes are sent exactly as typed.
 - Unknown message types and fields are ignored, so old and new versions work together.

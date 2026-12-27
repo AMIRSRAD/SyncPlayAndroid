@@ -5,6 +5,8 @@ import com.syncplay.core.sync.Clock
 import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.ApplicationEngine
+import io.ktor.server.engine.applicationEngineEnvironment
+import io.ktor.server.engine.connector
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.plugins.origin
 import io.ktor.server.routing.routing
@@ -15,6 +17,7 @@ import io.ktor.websocket.CloseReason
 import io.ktor.websocket.Frame
 import io.ktor.websocket.close
 import io.ktor.websocket.readText
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -135,20 +138,31 @@ class HostServer(
      * Deliberately outside any coroutine. Called from within one, `embeddedServer` resolves
      * to an overload that makes the server a child of it, and [start] would then wait for
      * the server to stop instead of returning.
+     *
+     * The engine binds in a coroutine of its own. When the port is taken it reports that to
+     * us *and* fails there with nobody to catch it, which on Android ends the app. Hence the
+     * handler; [start] learns of the failure the other way.
      */
     private fun launchEngine(port: Int): ApplicationEngine =
-        embeddedServer(CIO, port = port, host = bindAddress) {
-            install(WebSockets) {
-                // Older desktops send 128 KiB chunks, base64-encoded inside JSON, so frames
-                // of roughly 176 KB are routine. The stock limit would sever a file transfer
-                // mid-stream.
-                maxFrameSize = MAX_FRAME_BYTES
+        embeddedServer(CIO, applicationEngineEnvironment {
+            parentCoroutineContext = CoroutineExceptionHandler { _, e -> e.printStackTrace() }
+            connector {
+                this.port = port
+                host = bindAddress
             }
-            routing {
-                // Any path: the desktop client dials the bare origin.
-                webSocket("/{...}") { serve(this) }
+            module {
+                install(WebSockets) {
+                    // Older desktops send 128 KiB chunks, base64-encoded inside JSON, so
+                    // frames of roughly 176 KB are routine. The stock limit would sever a
+                    // file transfer mid-stream.
+                    maxFrameSize = MAX_FRAME_BYTES
+                }
+                routing {
+                    // Any path: the desktop client dials the bare origin.
+                    webSocket("/{...}") { serve(this) }
+                }
             }
-        }.also { it.start(wait = false) }
+        }).also { it.start(wait = false) }
 
     /**
      * Open a room for this device to host. Codes the server did not create are refused, so

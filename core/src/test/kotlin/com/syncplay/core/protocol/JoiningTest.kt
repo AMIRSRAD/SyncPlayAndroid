@@ -26,10 +26,32 @@ class JoiningTest {
     @Test
     fun `refusals are explained`() {
         assertTrue(JoinRefusal.message("unknown_code", wasIn = false).startsWith("No session with that code"))
-        assertTrue(JoinRefusal.message("unknown_code", wasIn = true).startsWith("The host started a new session"))
+        assertTrue(JoinRefusal.message("unknown_code", wasIn = true).contains("Ask the host for the new code"))
+        assertEquals("The host removed you from the session.", JoinRefusal.message("removed", wasIn = true))
         assertTrue(JoinRefusal.message("too_many_attempts", wasIn = false).startsWith("Too many wrong codes"))
         assertEquals("The host refused the connection.", JoinRefusal.message("not_host", wasIn = false))
         assertEquals("The host refused the connection.", JoinRefusal.message("something_new", wasIn = true))
+    }
+
+    @Test
+    fun `a desktop 2 code is accepted with or without its dash`() {
+        assertEquals("K7M2QX4P", Wire.normalizeCode(" K7M2-QX4P "))
+        assertTrue(Wire.isValidCode(Wire.normalizeCode("K7M2-QX4P")))
+        assertEquals("K7M2QX4P", Wire.normalizeCode("K7M2QX4P"))
+        // Not the shape of a generated code, so a password: the dash belongs to it.
+        assertEquals("movie-night", Wire.normalizeCode("movie-night"))
+        assertEquals("AB-CD", Wire.normalizeCode("AB-CD"))
+    }
+
+    @Test
+    fun `what desktop 2 adds to known messages is ignored`() {
+        assertEquals(
+            Incoming.State(time = 5.0, playing = true, speed = 1.0, seq = 9, lat = 0.0),
+            MessageCodec.decode(
+                """{"type":"state","timestamp":5,"playing":true,"speed":1,"seq":9,"lat":0,"at":123.5,"act":"seek","by":"Sara","byPid":"0a","val":5,"pid":"0b"}""",
+            ),
+        )
+        assertEquals(Incoming.Ignored("countdown"), MessageCodec.decode("""{"type":"countdown","at":1}"""))
     }
 
     @Test
